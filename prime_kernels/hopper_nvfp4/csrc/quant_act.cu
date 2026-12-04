@@ -79,7 +79,8 @@ __device__ __forceinline__ uint32_t quantize_pair_4over6(__nv_bfloat162 v, float
   return pick4 ? byte4 : byte6;
 }
 
-// TPR threads per row (a multiple of 32), 256 / TPR rows per CTA; 8 threads per 16-element block.
+// TPR threads per row (a multiple of 32), 256 / TPR rows per CTA; 8 threads per 16-element block. Rows longer than one
+// pass of TPR / 8 blocks are split over `num_passes` CTAs, each computing the row amax and quantizing one pass.
 template <int TPR>
 __global__ void __launch_bounds__(256)
     quantize_act_kernel(const __nv_bfloat162* __restrict__ x, int64_t num_rows, int64_t num_blocks_per_row,
@@ -88,9 +89,11 @@ __global__ void __launch_bounds__(256)
   constexpr int kRowsPerCta = 256 / TPR;
   constexpr int kWarpsPerRow = TPR / 32;
   constexpr int kBlocksPerPass = TPR / 8;
+  int const num_passes = static_cast<int>((num_blocks_per_row + kBlocksPerPass - 1) / kBlocksPerPass);
+  int const pass = blockIdx.x % num_passes;
   int const local_row = threadIdx.x / TPR, lt = threadIdx.x % TPR;
   int const group = lt / 8, lane8 = lt % 8;
-  int64_t const row = static_cast<int64_t>(blockIdx.x) * kRowsPerCta + local_row;
+  int64_t const row = static_cast<int64_t>(blockIdx.x / num_passes) * kRowsPerCta + local_row;
   bool const active = row < num_rows;
   const __nv_bfloat162* src = x + row * num_blocks_per_row * 8 + lane8;
   int64_t const num_pairs = num_blocks_per_row * 8;
@@ -121,21 +124,18 @@ __global__ void __launch_bounds__(256)
     encode = min_ftz(div_rn_ftz(global_scale, row_amax), FLT_MAX);
     if (encode == 0.0f) encode = 1.0f;
   }
-  if (lt == 0) token_scale[row] = encode != 0.0f ? div_rn_ftz(1.0f, encode) : 0.0f;
+  if (lt == 0 && pass == 0) token_scale[row] = encode != 0.0f ? div_rn_ftz(1.0f, encode) : 0.0f;
 
-  // passes of whole warps; a warp past the row end idles through the shuffles of its pass
-  int64_t const num_passes = (num_blocks_per_row + kBlocksPerPass - 1) / kBlocksPerPass;
-  for (int64_t pass = 0; pass < num_passes; pass++) {
-    int64_t const b = pass * kBlocksPerPass + group;
-    bool const valid = b < num_blocks_per_row;
-    __nv_bfloat162 const v = valid ? src[b * 8] : __floats2bfloat162_rn(0.0f, 0.0f);
-    uint8_t sf_byte;
-    uint32_t const byte = quantize_pair_4over6(v, encode, row_amax, sf_byte);
-    if (valid) {
-      int64_t const out = row * num_blocks_per_row + b;
-      packed[out * 8 + lane8] = static_cast<uint8_t>(byte);
-      if (lane8 == 0) sf_out[out] = sf_byte;
-    }
+  // a warp past the row end idles through the shuffles
+  int64_t const b = static_cast<int64_t>(pass) * kBlocksPerPass + group;
+  bool const valid = b < num_blocks_per_row;
+  __nv_bfloat162 const v = valid ? src[b * 8] : __floats2bfloat162_rn(0.0f, 0.0f);
+  uint8_t sf_byte;
+  uint32_t const byte = quantize_pair_4over6(v, encode, row_amax, sf_byte);
+  if (valid) {
+    int64_t const out = row * num_blocks_per_row + b;
+    packed[out * 8 + lane8] = static_cast<uint8_t>(byte);
+    if (lane8 == 0) sf_out[out] = sf_byte;
   }
 }
 
@@ -155,7 +155,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_act_nvfp4(const
   if (M == 0) return {packed, sf, token_scale};
   auto stream = at::cuda::getCurrentCUDAStream();
   auto launch = [&](auto kernel, int rows_per_cta) {
-    kernel<<<(M + rows_per_cta - 1) / rows_per_cta, 256, 0, stream>>>(
+    int64_t const passes = (K / 16 + 256 / rows_per_cta / 8 - 1) / (256 / rows_per_cta / 8);
+    kernel<<<(M + rows_per_cta - 1) / rows_per_cta * passes, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat162*>(x.data_ptr()), M, K / 16, static_cast<float>(global_scale_inv),
         packed.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), token_scale.data_ptr<float>());
   };
