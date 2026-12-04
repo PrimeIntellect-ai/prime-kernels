@@ -185,6 +185,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_act_nvfp4(const
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 && x.is_contiguous());
   int64_t const M = x.size(0), K = x.size(1);
   TORCH_CHECK(K % 16 == 0);
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "quantize_act_nvfp4: x must be 16-byte aligned");
   auto opts = x.options().dtype(torch::kUInt8);
   auto packed = torch::empty({M, K / 2}, opts);
   auto sf = torch::empty({M, K / 16}, opts);

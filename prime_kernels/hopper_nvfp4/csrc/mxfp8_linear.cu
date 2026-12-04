@@ -358,6 +358,7 @@ void mxfp8_linear(const torch::Tensor& x, const torch::Tensor& codes, const torc
                   int64_t block_m) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 && x.is_contiguous());
   TORCH_CHECK(out.scalar_type() == torch::kBFloat16 && out.is_contiguous() && out.size(0) == x.size(0));
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "mxfp8_linear: x must be 16-byte aligned");
   TORCH_CHECK(codes.size(0) * 16 == out.size(1) && codes.size(1) * ml::kChunk == x.size(1));
   if (x.size(0) == 0) return;
   if (block_m == 8) return launch_mxfp8_linear<1>(x, codes, scales, out);

@@ -59,6 +59,7 @@ void launch_quantize_mxfp8(const __nv_bfloat16* x, int64_t num_blocks, uint8_t* 
 // x: [..., K] bf16 -> e4m3 values (as uint8, same shape) and E8M0 scales [..., K/32] (uint8).
 std::tuple<torch::Tensor, torch::Tensor> quantize_mxfp8(const torch::Tensor& x) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.is_contiguous());
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "quantize_mxfp8: x must be 16-byte aligned");
   int64_t const K = x.size(-1);
   TORCH_CHECK(K % 32 == 0);
   auto q = torch::empty(x.sizes(), x.options().dtype(torch::kUInt8));
@@ -76,6 +77,8 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_mxfp8(const torch::Tensor& x) 
 void dequantize_mxfp8(const torch::Tensor& x, torch::Tensor& out) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.is_contiguous());
   TORCH_CHECK(out.scalar_type() == torch::kBFloat16 && out.is_contiguous() && out.numel() == x.numel());
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "dequantize_mxfp8: x must be 16-byte aligned");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0, "dequantize_mxfp8: out must be 16-byte aligned");
   TORCH_CHECK(x.size(-1) % 32 == 0);
   int64_t const num_blocks = x.numel() / 32;
   if (num_blocks == 0) return;

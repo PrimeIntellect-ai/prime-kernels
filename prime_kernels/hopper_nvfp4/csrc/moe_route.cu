@@ -137,6 +137,8 @@ void moe_finalize(const torch::Tensor& y, const torch::Tensor& topk_weights, tor
   TORCH_CHECK(y.scalar_type() == torch::kBFloat16 && topk_weights.scalar_type() == torch::kBFloat16 &&
               out.scalar_type() == torch::kBFloat16);
   TORCH_CHECK(y.is_contiguous() && topk_weights.is_contiguous() && out.is_contiguous());
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(y.data_ptr()) % 16 == 0, "moe_finalize: y must be 16-byte aligned");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0, "moe_finalize: out must be 16-byte aligned");
   int64_t const T = topk_weights.size(0), top_k = topk_weights.size(1), N = out.size(-1);
   TORCH_CHECK(top_k == 8, "only top_k = 8 is instantiated");
   TORCH_CHECK(N % 8 == 0 && y.numel() == T * top_k * N && out.numel() == T * N);
