@@ -4,10 +4,9 @@ vLLM mxfp8_e4m3_quantize). Inputs come from seeded CPU generators; the B200 outp
 
 import hashlib
 
+import prime_kernels
 import pytest
 import torch
-
-import prime_kernels
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and prime_kernels.is_available("hopper_nvfp4")), reason="needs hopper_nvfp4"
