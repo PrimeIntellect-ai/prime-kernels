@@ -34,23 +34,30 @@ __global__ void quantize_mxfp8_kernel(const __nv_bfloat162* __restrict__ x, int6
     __nv_fp8x2_e4m3 const pair = mxfp8_quantize_pair(v[i], inv_scale);
     if constexpr (DEQUANT) {
       float2 const back = static_cast<float2>(pair);
-      deq[block * 16 + i] = __floats2bfloat162_rn(__fmul_rn(back.x, descale), __fmul_rn(back.y, descale));
+      v[i] = __floats2bfloat162_rn(__fmul_rn(back.x, descale), __fmul_rn(back.y, descale));
     } else {
       uint32_t const bits = reinterpret_cast<const uint16_t&>(pair);
       if (i % 2 == 0) out[i / 2] = bits;
       else out[i / 2] |= bits << 16;
     }
   }
-  if constexpr (!DEQUANT) {
+  if constexpr (DEQUANT) {
+    uint4* dst = reinterpret_cast<uint4*>(deq + block * 16);
+#pragma unroll
+    for (int i = 0; i < 4; i++) dst[i] = *reinterpret_cast<const uint4*>(&v[4 * i]);
+  } else {
     uint4* dst = reinterpret_cast<uint4*>(q + block * 32);
     dst[0] = make_uint4(out[0], out[1], out[2], out[3]);
     dst[1] = make_uint4(out[4], out[5], out[6], out[7]);
   }
 }
 
+// Small CTAs: decode-sized inputs (a few thousand blocks) spread over more SMs.
+constexpr int kQuantThreads = 64;
+
 void launch_quantize_mxfp8(const __nv_bfloat16* x, int64_t num_blocks, uint8_t* q, uint8_t* scales,
                            cudaStream_t stream) {
-  quantize_mxfp8_kernel<false><<<(num_blocks + 255) / 256, 256, 0, stream>>>(
+  quantize_mxfp8_kernel<false><<<(num_blocks + kQuantThreads - 1) / kQuantThreads, kQuantThreads, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat162*>(x), num_blocks, q, scales, nullptr);
 }
 
@@ -82,7 +89,9 @@ void dequantize_mxfp8(const torch::Tensor& x, torch::Tensor& out) {
   TORCH_CHECK(x.size(-1) % 32 == 0);
   int64_t const num_blocks = x.numel() / 32;
   if (num_blocks == 0) return;
-  hopper_nvfp4::quantize_mxfp8_kernel<true><<<(num_blocks + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  int const threads = hopper_nvfp4::kQuantThreads;
+  hopper_nvfp4::quantize_mxfp8_kernel<true><<<(num_blocks + threads - 1) / threads, threads, 0,
+                                               at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat162*>(x.data_ptr()), num_blocks, nullptr, nullptr,
       reinterpret_cast<__nv_bfloat162*>(out.data_ptr()));
 }
