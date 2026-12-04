@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import torch
+
+from . import _C  # noqa: F401  # registers the hopper_nvfp4 ops
+from .moe_triton import nvfp4_moe_gemm
+
+__all__ = [
+    "moe_finalize",
+    "mxfp8_fake_quant",
+    "nvfp4_moe_gemm",
+    "quantize_act",
+    "quantize_mxfp8",
+    "quantize_weight",
+    "route",
+]
+
+# FlashInfer's per-token recipe: per-token decode scale = row amax / (448 * 6)
+PER_TOKEN_GLOBAL_SCALE_INV = 1.0 / (448.0 * 6.0)
+
+
+def quantize_weight(w: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """vLLM's ``scaled_fp4_quant`` per expert: ``w`` [E, N, K] BF16 and the FP32 encode scales [E] (448 * 6 / amax)
+    -> packed E2M1 [E, N, K // 2] and E4M3 block scales [E, N, K // 16], both uint8."""
+    return torch.ops.hopper_nvfp4.quantize_weight(w, global_scale)
+
+
+def quantize_act(
+    x: torch.Tensor, global_scale_inv: float = PER_TOKEN_GLOBAL_SCALE_INV
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FlashInfer's per-token NVFP4 quantizer with 4/6 scaling and IEEE division: ``x`` [M, K] BF16 -> packed E2M1
+    [M, K // 2], E4M3 block scales [M, K // 16] (uint8) and FP32 per-token decode scales [M]."""
+    return torch.ops.hopper_nvfp4.quantize_act(x, global_scale_inv)
+
+
+def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """FlashInfer's MXFP8 quantizer (cute-dsl, as vLLM's online MXFP8 linears run it): ``x`` [..., K] BF16 -> E4M3
+    values (uint8 bits, same shape) and E8M0 scales [..., K // 32] (uint8)."""
+    return torch.ops.hopper_nvfp4.quantize_mxfp8(x)
+
+
+def mxfp8_fake_quant(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    """MXFP8 quantize-dequantize of BF16 ``x`` back to BF16, exactly the values an MXFP8 GEMM multiplies."""
+    out = torch.empty_like(x) if out is None else out
+    torch.ops.hopper_nvfp4.dequantize_mxfp8(x, out)
+    return out
+
+
+def route(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """trtllm-gen ``RenormalizeNaive`` routing: top-k of the BF16 logits (ties -> lower expert), softmax over them.
+    Returns expert ids [T, top_k] int32 (descending logit order) and BF16 weights [T, top_k]."""
+    return torch.ops.hopper_nvfp4.route(logits, top_k)
+
+
+def moe_finalize(y: torch.Tensor, topk_weights: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """trtllm-gen finalize: ``out[t] = bf16(sum_k w[t, k] * y[t * top_k + k])`` in FP32, with its slot order."""
+    torch.ops.hopper_nvfp4.moe_finalize(y, topk_weights, out)
+    return out
+
+
+@torch.library.register_fake("hopper_nvfp4::route")
+def _route_fake(logits, top_k):
+    T = logits.shape[0]
+    return logits.new_empty(T, top_k, dtype=torch.int32), logits.new_empty(T, top_k)
+
+
+@torch.library.register_fake("hopper_nvfp4::moe_finalize")
+def _moe_finalize_fake(y, topk_weights, out):
+    return None
+
+
+@torch.library.register_fake("hopper_nvfp4::quantize_mxfp8")
+def _quantize_mxfp8_fake(x):
+    return x.new_empty(x.shape, dtype=torch.uint8), x.new_empty(*x.shape[:-1], x.shape[-1] // 32, dtype=torch.uint8)
+
+
+@torch.library.register_fake("hopper_nvfp4::quantize_weight")
+def _quantize_weight_fake(w, global_scale):
+    E, N, K = w.shape
+    return w.new_empty(E, N, K // 2, dtype=torch.uint8), w.new_empty(E, N, K // 16, dtype=torch.uint8)
+
+
+@torch.library.register_fake("hopper_nvfp4::quantize_act")
+def _quantize_act_fake(x, global_scale_inv):
+    M, K = x.shape
+    return (
+        x.new_empty(M, K // 2, dtype=torch.uint8),
+        x.new_empty(M, K // 16, dtype=torch.uint8),
+        x.new_empty(M, dtype=torch.float32),
+    )
