@@ -57,7 +57,7 @@ arch = ["8.0", "9.0", "10.0", "10.3"]
 #cxx-std = 20
 
 [hopper_nvfp4]
-description = "NVFP4 / MXFP8 quantizers, MoE routing and finalize bit-identical to Blackwell (FlashInfer / vLLM), NVFP4 MoE GEMMs on Hopper"
+description = "NVFP4 / MXFP8 quantizers, MoE routing and finalize bit-identical to Blackwell (FlashInfer / vLLM), NVFP4 MoE and MXFP8 linear GEMMs on Hopper"
 ops = "hopper_nvfp4"
 sources = [
     "csrc/torch_interface.cpp",
@@ -66,6 +66,7 @@ sources = [
     "csrc/quant_mxfp8.cu",
     "csrc/moe_route.cu",
     "csrc/moe_gemm.cu",
+    "csrc/mxfp8_linear.cu",
 ]
 include-dirs = ["csrc"]
 arch = ["9.0a"]

@@ -9,6 +9,9 @@ void dequantize_mxfp8(const torch::Tensor& x, torch::Tensor& out);
 std::tuple<torch::Tensor, torch::Tensor> route_renormalize(const torch::Tensor& logits, int64_t top_k);
 void moe_finalize(const torch::Tensor& y, const torch::Tensor& topk_weights, torch::Tensor& out);
 std::tuple<torch::Tensor, torch::Tensor> repack_weight_nvfp4(const torch::Tensor& packed, const torch::Tensor& sf);
+std::tuple<torch::Tensor, torch::Tensor> repack_mxfp8_weight(const torch::Tensor& q, const torch::Tensor& s);
+void mxfp8_linear(const torch::Tensor& x, const torch::Tensor& codes, const torch::Tensor& scales, torch::Tensor& out,
+                  int64_t block_m);
 torch::Tensor dequant_act_nvfp4(const torch::Tensor& packed, const torch::Tensor& sf);
 void moe_gemm_f16a_nvfp4(const torch::Tensor& act, const torch::Tensor& a_scale, const torch::Tensor& w_codes,
                          const torch::Tensor& w_scales, const torch::Tensor& w_scale2, torch::Tensor& out,
@@ -41,6 +44,10 @@ TORCH_LIBRARY_FRAGMENT(hopper_nvfp4, m) {
       "Tensor(a!) out, Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, int top_k, bool a_per_token, "
       "bool gated, int block_m) -> ()");
   m.impl("moe_gemm", torch::kCUDA, &moe_gemm_nvfp4);
+  m.def("repack_mxfp8_weight(Tensor q, Tensor s) -> (Tensor, Tensor)");
+  m.impl("repack_mxfp8_weight", torch::kCUDA, &repack_mxfp8_weight);
+  m.def("mxfp8_linear(Tensor x, Tensor codes, Tensor scales, Tensor(a!) out, int block_m) -> ()");
+  m.impl("mxfp8_linear", torch::kCUDA, &mxfp8_linear);
   m.def("dequant_act(Tensor packed, Tensor sf) -> Tensor");
   m.impl("dequant_act", torch::kCUDA, &dequant_act_nvfp4);
   m.def(

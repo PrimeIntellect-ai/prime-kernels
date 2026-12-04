@@ -6,41 +6,15 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/all.h>
 
-#include "nvfp4_common.cuh"
+#include "mxfp8_common.cuh"
 
 namespace hopper_nvfp4 {
-
-__device__ __forceinline__ uint32_t float_to_ue8m0_round_up(float value) {
-  uint32_t const bits = __float_as_uint(value);
-  uint32_t const exp_biased = (bits >> 23) & 0xFFu;
-  uint32_t const mantissa = bits & 0x7FFFFFu;
-  uint32_t bump = mantissa != 0 ? 1u : 0u;
-  if (exp_biased == 0 && mantissa <= 0x400000u) bump = 0;
-  uint32_t const result = min(exp_biased + bump, 254u);
-  return value <= 0.0f ? 0u : result;
-}
-
-__device__ __forceinline__ float ue8m0_to_inv_scale(uint32_t e) {
-  int const new_exp = max(254 - static_cast<int>(e), 0);
-  return e == 0 ? 0.0f : __uint_as_float(static_cast<uint32_t>(new_exp) << 23);
-}
-
-__device__ __forceinline__ float fmax_ptx(float a, float b) {
-  float d;
-  asm("max.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
-  return d;
-}
-
-__device__ __forceinline__ float fmin_ptx(float a, float b) {
-  float d;
-  asm("min.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
-  return d;
-}
 
 // One thread per 32-element block.
 template <bool DEQUANT>
 __global__ void quantize_mxfp8_kernel(const __nv_bfloat162* __restrict__ x, int64_t num_blocks, uint8_t* __restrict__ q,
                                       uint8_t* __restrict__ scales, __nv_bfloat162* __restrict__ deq) {
+  asm volatile("griddepcontrol.launch_dependents;");  // lets a PDL-launched consumer (mxfp8_linear) start its prologue
   int64_t const block = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (block >= num_blocks) return;
   __nv_bfloat162 v[16];
@@ -48,28 +22,16 @@ __global__ void quantize_mxfp8_kernel(const __nv_bfloat162* __restrict__ x, int6
 #pragma unroll
   for (int i = 0; i < 4; i++) *reinterpret_cast<uint4*>(&v[4 * i]) = src[i];
 
-  float amax = 0.0f;
-#pragma unroll
-  for (int t = 0; t < 4; t++) {
-    __nv_bfloat162 const m01 = __hmax2(__habs2(v[4 * t]), __habs2(v[4 * t + 1]));
-    __nv_bfloat162 const m23 = __hmax2(__habs2(v[4 * t + 2]), __habs2(v[4 * t + 3]));
-    __nv_bfloat162 const m = __hmax2(m01, m23);
-    float const local = fmax_ptx(__bfloat162float(m.x), __bfloat162float(m.y));
-    amax = t == 0 ? local : fmaxf(amax, local);
-  }
-  float const normalized_max = __fmul_rn(amax, 1.0f / 448.0f);
-  uint32_t const e = float_to_ue8m0_round_up(normalized_max);
-  float const inv_scale = ue8m0_to_inv_scale(e);
+  uint32_t e;
+  float inv_scale;
+  mxfp8_block_scale(v, e, inv_scale);
 
   if constexpr (!DEQUANT) scales[block] = static_cast<uint8_t>(e);
   float const descale = __uint_as_float(e << 23);  // 2^(e - 127); e == 0 -> 0 (the values are 0 then)
   uint32_t out[8];
 #pragma unroll
   for (int i = 0; i < 16; i++) {
-    float2 const f = __bfloat1622float2(v[i]);
-    float const a = fmax_ptx(fmin_ptx(__fmul_rn(f.x, inv_scale), 448.0f), -448.0f);
-    float const b = fmax_ptx(fmin_ptx(__fmul_rn(f.y, inv_scale), 448.0f), -448.0f);
-    __nv_fp8x2_e4m3 const pair(make_float2(a, b));
+    __nv_fp8x2_e4m3 const pair = mxfp8_quantize_pair(v[i], inv_scale);
     if constexpr (DEQUANT) {
       float2 const back = static_cast<float2>(pair);
       deq[block * 16 + i] = __floats2bfloat162_rn(__fmul_rn(back.x, descale), __fmul_rn(back.y, descale));
@@ -86,6 +48,12 @@ __global__ void quantize_mxfp8_kernel(const __nv_bfloat162* __restrict__ x, int6
   }
 }
 
+void launch_quantize_mxfp8(const __nv_bfloat16* x, int64_t num_blocks, uint8_t* q, uint8_t* scales,
+                           cudaStream_t stream) {
+  quantize_mxfp8_kernel<false><<<(num_blocks + 255) / 256, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat162*>(x), num_blocks, q, scales, nullptr);
+}
+
 }  // namespace hopper_nvfp4
 
 // x: [..., K] bf16 -> e4m3 values (as uint8, same shape) and E8M0 scales [..., K/32] (uint8).
@@ -99,9 +67,8 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_mxfp8(const torch::Tensor& x) 
   auto scales = torch::empty(scale_shape, x.options().dtype(torch::kUInt8));
   int64_t const num_blocks = x.numel() / 32;
   if (num_blocks == 0) return {q, scales};
-  hopper_nvfp4::quantize_mxfp8_kernel<false><<<(num_blocks + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat162*>(x.data_ptr()), num_blocks, q.data_ptr<uint8_t>(),
-      scales.data_ptr<uint8_t>(), nullptr);
+  hopper_nvfp4::launch_quantize_mxfp8(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), num_blocks,
+                                      q.data_ptr<uint8_t>(), scales.data_ptr<uint8_t>(), at::cuda::getCurrentCUDAStream());
   return {q, scales};
 }
 

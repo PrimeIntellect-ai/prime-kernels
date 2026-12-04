@@ -8,11 +8,13 @@ from .moe_triton import nvfp4_moe_gemm
 __all__ = [
     "moe_finalize",
     "moe_gemm",
+    "mxfp8_linear",
     "mxfp8_fake_quant",
     "nvfp4_moe_gemm",
     "quantize_act",
     "quantize_mxfp8",
     "quantize_weight",
+    "repack_mxfp8_weight",
     "repack_weight",
     "route",
 ]
@@ -90,6 +92,20 @@ def moe_gemm(
     return out
 
 
+def repack_mxfp8_weight(q: torch.Tensor, scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``quantize_mxfp8`` output of a [N, K] weight -> the ``mxfp8_linear`` layout (codes [N // 16, K // 64, 32, 32] and
+    scales [N // 16, K // 64, 8, 4], uint8; one 1 KB + 32 B chunk per 16 rows x 64 columns)."""
+    return torch.ops.hopper_nvfp4.repack_mxfp8_weight(q, scales)
+
+
+def mxfp8_linear(x: torch.Tensor, w: tuple[torch.Tensor, torch.Tensor], out: torch.Tensor, block_m: int) -> torch.Tensor:
+    """``out = mxfp8(x) @ W^T`` for ``w`` from ``repack_mxfp8_weight``: ``x`` is quantized by ``quantize_mxfp8``, the GEMM
+    (launched with programmatic dependent launch) multiplies the exact E4M3 values with FP32 accumulation, block_m
+    (8 / 16 / 24 / 32) rows per CTA. Meant for decode-sized ``x``."""
+    torch.ops.hopper_nvfp4.mxfp8_linear(x, *w, out, block_m)
+    return out
+
+
 @torch.library.register_fake("hopper_nvfp4::repack_weight")
 def _repack_weight_fake(packed, sf):
     E, N, K2 = packed.shape
@@ -104,6 +120,17 @@ def _moe_gemm_fake(*args):
 
 @torch.library.register_fake("hopper_nvfp4::moe_gemm_f16a")
 def _moe_gemm_f16a_fake(*args):
+    return None
+
+
+@torch.library.register_fake("hopper_nvfp4::repack_mxfp8_weight")
+def _repack_mxfp8_weight_fake(q, s):
+    N, K = q.shape
+    return q.new_empty(N // 16, K // 64, 32, 32), q.new_empty(N // 16, K // 64, 8, 4)
+
+
+@torch.library.register_fake("hopper_nvfp4::mxfp8_linear")
+def _mxfp8_linear_fake(*args):
     return None
 
 
