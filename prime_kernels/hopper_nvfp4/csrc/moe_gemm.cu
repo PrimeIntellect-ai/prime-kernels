@@ -125,7 +125,7 @@ __device__ __forceinline__ void mma_chunk(float (&acc)[NT][4], float (&acc_up)[N
 // through a kDepth-deep register ring; the CTA's BM activation rows are staged kStageK at a time into double-buffered
 // smem as exact FP16 (e2m1 * sf * 2^-7), the next stage loaded into registers while the current one is consumed.
 template <int NT, bool GATED, bool A_PER_TOKEN>
-__global__ void __launch_bounds__(kGemmWarps * 32)
+__global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
     moe_gemm_kernel(const uint8_t* __restrict__ a_packed, const uint8_t* __restrict__ a_sf,
                     const float* __restrict__ a_scale, const uint4* __restrict__ w_codes,
                     const uint2* __restrict__ w_scales, const float* __restrict__ w_scale2,
