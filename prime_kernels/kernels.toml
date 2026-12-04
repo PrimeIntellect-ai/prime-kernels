@@ -65,6 +65,7 @@ sources = [
     "csrc/quant_act.cu",
     "csrc/quant_mxfp8.cu",
     "csrc/moe_route.cu",
+    "csrc/moe_gemm.cu",
 ]
 include-dirs = ["csrc"]
 arch = ["9.0a"]

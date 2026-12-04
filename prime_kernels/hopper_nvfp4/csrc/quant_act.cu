@@ -7,7 +7,6 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cfloat>
-#include <cub/block/block_reduce.cuh>
 #include <torch/all.h>
 
 #include "nvfp4_common.cuh"
@@ -74,15 +73,21 @@ __device__ __forceinline__ uint64_t quantize_block_4over6(const __nv_bfloat162 (
   return bits6;
 }
 
-template <int BLOCK_SIZE>
-__global__ void quantize_act_kernel(const __nv_bfloat162* __restrict__ x, int64_t num_blocks_per_row,
-                                    float global_scale_inv, uint64_t* __restrict__ packed,
-                                    uint8_t* __restrict__ sf_out, float* __restrict__ token_scale) {
-  int64_t const row = blockIdx.x;
+// TPR threads per row (a multiple of 32), 128 / TPR rows per CTA.
+template <int TPR>
+__global__ void __launch_bounds__(128)
+    quantize_act_kernel(const __nv_bfloat162* __restrict__ x, int64_t num_rows, int64_t num_blocks_per_row,
+                        float global_scale_inv, uint64_t* __restrict__ packed, uint8_t* __restrict__ sf_out,
+                        float* __restrict__ token_scale) {
+  constexpr int kRowsPerCta = 128 / TPR;
+  constexpr int kWarpsPerRow = TPR / 32;
+  int const local_row = threadIdx.x / TPR, lt = threadIdx.x % TPR;
+  int64_t const row = static_cast<int64_t>(blockIdx.x) * kRowsPerCta + local_row;
+  bool const active = row < num_rows;
   const uint4* src = reinterpret_cast<const uint4*>(x + row * num_blocks_per_row * 8);
 
   float local_amax = 0.0f;
-  for (int64_t b = threadIdx.x; b < num_blocks_per_row; b += BLOCK_SIZE) {
+  for (int64_t b = lt; active && b < num_blocks_per_row; b += TPR) {
     __nv_bfloat162 v[8];
     *reinterpret_cast<uint4*>(&v[0]) = src[2 * b];
     *reinterpret_cast<uint4*>(&v[4]) = src[2 * b + 1];
@@ -91,13 +96,20 @@ __global__ void quantize_act_kernel(const __nv_bfloat162* __restrict__ x, int64_
     for (int i = 0; i < 8; i++) m = __hmax2(m, __habs2(v[i]));
     local_amax = max_ftz(local_amax, __bfloat162float(__hmax(m.x, m.y)));
   }
-  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp;
-  __shared__ float row_amax_smem;
-  float const reduced = BlockReduce(temp).Reduce(local_amax, [](float a, float b) { return max_ftz(a, b); });
-  if (threadIdx.x == 0) row_amax_smem = reduced;
-  __syncthreads();
-  float const row_amax = row_amax_smem;
+  // max is exact and order-independent (NaN-dropping like the reference)
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1)
+    local_amax = max_ftz(local_amax, __shfl_xor_sync(0xFFFFFFFFu, local_amax, mask));
+  float row_amax = local_amax;
+  if constexpr (kWarpsPerRow > 1) {
+    __shared__ float warp_amax[4];
+    if (threadIdx.x % 32 == 0) warp_amax[threadIdx.x / 32] = local_amax;
+    __syncthreads();
+    row_amax = warp_amax[local_row * kWarpsPerRow];
+#pragma unroll
+    for (int w = 1; w < kWarpsPerRow; w++) row_amax = max_ftz(row_amax, warp_amax[local_row * kWarpsPerRow + w]);
+  }
+  if (!active) return;
 
   float encode = 0.0f;
   if (row_amax != 0.0f) {
@@ -105,9 +117,9 @@ __global__ void quantize_act_kernel(const __nv_bfloat162* __restrict__ x, int64_
     encode = min_ftz(div_rn_ftz(global_scale, row_amax), FLT_MAX);
     if (encode == 0.0f) encode = 1.0f;
   }
-  if (threadIdx.x == 0) token_scale[row] = encode != 0.0f ? div_rn_ftz(1.0f, encode) : 0.0f;
+  if (lt == 0) token_scale[row] = encode != 0.0f ? div_rn_ftz(1.0f, encode) : 0.0f;
 
-  for (int64_t b = threadIdx.x; b < num_blocks_per_row; b += BLOCK_SIZE) {
+  for (int64_t b = lt; b < num_blocks_per_row; b += TPR) {
     __nv_bfloat162 v[8];
     *reinterpret_cast<uint4*>(&v[0]) = src[2 * b];
     *reinterpret_cast<uint4*>(&v[4]) = src[2 * b + 1];
@@ -130,9 +142,19 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_act_nvfp4(const
   auto sf = torch::empty({M, K / 16}, opts);
   auto token_scale = torch::empty({M}, x.options().dtype(torch::kFloat32));
   if (M == 0) return {packed, sf, token_scale};
-  constexpr int kBlock = 128;
-  hopper_nvfp4::quantize_act_kernel<kBlock><<<M, kBlock, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat162*>(x.data_ptr()), K / 16, static_cast<float>(global_scale_inv),
-      reinterpret_cast<uint64_t*>(packed.data_ptr()), sf.data_ptr<uint8_t>(), token_scale.data_ptr<float>());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto launch = [&](auto kernel, int rows_per_cta) {
+    kernel<<<(M + rows_per_cta - 1) / rows_per_cta, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat162*>(x.data_ptr()), M, K / 16, static_cast<float>(global_scale_inv),
+        reinterpret_cast<uint64_t*>(packed.data_ptr()), sf.data_ptr<uint8_t>(), token_scale.data_ptr<float>());
+  };
+  int64_t const blocks_per_row = K / 16;
+  if (blocks_per_row <= 32) {
+    launch(hopper_nvfp4::quantize_act_kernel<32>, 4);
+  } else if (blocks_per_row <= 64) {
+    launch(hopper_nvfp4::quantize_act_kernel<64>, 2);
+  } else {
+    launch(hopper_nvfp4::quantize_act_kernel<128>, 1);
+  }
   return {packed, sf, token_scale};
 }

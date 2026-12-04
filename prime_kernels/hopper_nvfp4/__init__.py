@@ -7,11 +7,13 @@ from .moe_triton import nvfp4_moe_gemm
 
 __all__ = [
     "moe_finalize",
+    "moe_gemm",
     "mxfp8_fake_quant",
     "nvfp4_moe_gemm",
     "quantize_act",
     "quantize_mxfp8",
     "quantize_weight",
+    "repack_weight",
     "route",
 ]
 
@@ -56,6 +58,44 @@ def moe_finalize(y: torch.Tensor, topk_weights: torch.Tensor, out: torch.Tensor)
     """trtllm-gen finalize: ``out[t] = bf16(sum_k w[t, k] * y[t * top_k + k])`` in FP32, with its slot order."""
     torch.ops.hopper_nvfp4.moe_finalize(y, topk_weights, out)
     return out
+
+
+def repack_weight(packed: torch.Tensor, block_scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Canonical NVFP4 expert weights (``quantize_weight`` output) -> the ``moe_gemm`` layout (codes
+    [E, N // 16, K // 64, 32, 16] and scales [E, N // 16, K // 64, 8, 8], uint8)."""
+    return torch.ops.hopper_nvfp4.repack_weight(packed, block_scales)
+
+
+def moe_gemm(
+    a: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    b: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+    a_per_token: bool,
+    gated: bool,
+    block_m: int,
+) -> torch.Tensor:
+    """CUDA version of ``nvfp4_moe_gemm`` for up to 32 rows per expert block (block_m in {8, 16, 32}), with ``b`` =
+    (repacked codes, repacked scales, per-expert decode scales). GEMM1 (``gated``) needs ``a_per_token``, GEMM2 not."""
+    torch.ops.hopper_nvfp4.moe_gemm(
+        *a, *b, out, sorted_token_ids, expert_ids, num_tokens_post_padded, top_k, a_per_token, gated, block_m
+    )
+    return out
+
+
+@torch.library.register_fake("hopper_nvfp4::repack_weight")
+def _repack_weight_fake(packed, sf):
+    E, N, K2 = packed.shape
+    K = K2 * 2
+    return packed.new_empty(E, N // 16, K // 64, 32, 16), packed.new_empty(E, N // 16, K // 64, 8, 8)
+
+
+@torch.library.register_fake("hopper_nvfp4::moe_gemm")
+def _moe_gemm_fake(*args):
+    return None
 
 
 @torch.library.register_fake("hopper_nvfp4::route")
