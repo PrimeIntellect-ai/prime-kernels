@@ -51,7 +51,8 @@ def mxfp8_fake_quant(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.
 
 
 def route(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """trtllm-gen ``RenormalizeNaive`` routing: top-k of the BF16 logits (ties -> lower expert), softmax over them.
+    """trtllm-gen ``RenormalizeNaive`` routing: top-k of the BF16 or FP32 logits in their own type (ties -> lower
+    expert), softmax over them.
     Returns expert ids [T, top_k] int32 (descending logit order) and BF16 weights [T, top_k]."""
     return torch.ops.hopper_nvfp4.route(logits, top_k)
 

@@ -28,42 +28,78 @@ __device__ __forceinline__ float fma_rn_ftz(float a, float b, float c) {
   return d;
 }
 
-// TRT-LLM's TopKRedType<bf16> key: cub radix order of the value bits, then 65535 - index (ties -> lower index).
-__device__ __forceinline__ uint32_t topk_key(uint16_t bits, int expert) {
-  uint32_t const ordered = (bits & 0x8000u) ? (~bits & 0xFFFFu) : (bits | 0x8000u);
-  return (ordered << 16) | (65535u - static_cast<uint32_t>(expert));
-}
+// TRT-LLM's TopKRedType key: cub radix order of the value bits above 65535 - index (ties -> lower index). BF16
+// logits give 32-bit keys, FP32 logits 64-bit keys; the top-k and the softmax then run on the logit's own type.
+template <typename T>
+struct RouteKey;
+
+template <>
+struct RouteKey<__nv_bfloat16> {
+  using Key = uint32_t;
+  __device__ __forceinline__ static Key make(__nv_bfloat16 value, int expert) {
+    uint32_t const bits = __bfloat16_as_ushort(value);
+    uint32_t const ordered = (bits & 0x8000u) ? (~bits & 0xFFFFu) : (bits | 0x8000u);
+    return (ordered << 16) | (65535u - static_cast<uint32_t>(expert));
+  }
+  __device__ __forceinline__ static float score(Key key) {
+    uint32_t const ordered = key >> 16;
+    uint32_t const bits = (ordered & 0x8000u) ? (ordered & 0x7FFFu) : (~ordered & 0xFFFFu);
+    return __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(bits)));
+  }
+  __device__ __forceinline__ static Key warp_max(Key key) { return __reduce_max_sync(0xFFFFFFFFu, key); }
+};
+
+template <>
+struct RouteKey<float> {
+  using Key = uint64_t;
+  __device__ __forceinline__ static Key make(float value, int expert) {
+    uint32_t const bits = __float_as_uint(value);
+    uint32_t const ordered = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+    return (static_cast<uint64_t>(ordered) << 32) | (65535u - static_cast<uint32_t>(expert));
+  }
+  __device__ __forceinline__ static float score(Key key) {
+    uint32_t const ordered = static_cast<uint32_t>(key >> 32);
+    return __uint_as_float((ordered & 0x80000000u) ? (ordered & 0x7FFFFFFFu) : ~ordered);
+  }
+  __device__ __forceinline__ static Key warp_max(Key key) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      Key const other = __shfl_xor_sync(0xFFFFFFFFu, key, mask);
+      key = other > key ? other : key;
+    }
+    return key;
+  }
+};
 
 // One warp per token. Slot k of the output is the k-th largest logit.
-template <int TOP_K, int PER_LANE>
-__global__ void route_kernel(const uint16_t* __restrict__ logits, int64_t num_tokens, int num_experts,
+template <typename T, int TOP_K, int PER_LANE>
+__global__ void route_kernel(const T* __restrict__ logits, int64_t num_tokens, int num_experts,
                              int32_t* __restrict__ topk_ids, __nv_bfloat16* __restrict__ topk_weights) {
+  using Key = typename RouteKey<T>::Key;
   int64_t const token = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   int const lane = threadIdx.x % 32;
   if (token >= num_tokens) return;
-  const uint16_t* row = logits + token * num_experts;
+  const T* row = logits + token * num_experts;
 
-  uint32_t keys[PER_LANE];
+  Key keys[PER_LANE];
 #pragma unroll
   for (int i = 0; i < PER_LANE; i++) {
     int const e = lane + 32 * i;
-    keys[i] = e < num_experts ? topk_key(row[e], e) : 0u;
+    keys[i] = e < num_experts ? RouteKey<T>::make(row[e], e) : Key{0};
   }
-  uint32_t mine = 0;
+  Key mine = 0;
 #pragma unroll
   for (int k = 0; k < TOP_K; k++) {
-    uint32_t best = keys[0];
+    Key best = keys[0];
 #pragma unroll
-    for (int i = 1; i < PER_LANE; i++) best = max(best, keys[i]);
-    best = __reduce_max_sync(0xFFFFFFFFu, best);
+    for (int i = 1; i < PER_LANE; i++) best = keys[i] > best ? keys[i] : best;
+    best = RouteKey<T>::warp_max(best);
 #pragma unroll
-    for (int i = 0; i < PER_LANE; i++) keys[i] = keys[i] == best ? 0u : keys[i];
+    for (int i = 0; i < PER_LANE; i++) keys[i] = keys[i] == best ? Key{0} : keys[i];
     if (lane == k) mine = best;
   }
 
-  uint32_t const ordered = mine >> 16;
-  uint16_t const bits = (ordered & 0x8000u) ? static_cast<uint16_t>(ordered & 0x7FFFu) : static_cast<uint16_t>(~ordered);
-  float const score = __bfloat162float(__ushort_as_bfloat16(bits));
+  float const score = RouteKey<T>::score(mine);
   float const max_score = __shfl_sync(0xFFFFFFFFu, score, 0);
   // expf(x) under fast math: ex2.approx.ftz(x * log2(e))
   float e = lane < TOP_K ? ex2_approx_ftz(mul_rn_ftz(sub_rn_ftz(score, max_score), 1.44269502162933349609f)) : 0.0f;
@@ -114,21 +150,29 @@ __global__ void finalize_kernel(const uint4* __restrict__ y, const __nv_bfloat16
 
 }  // namespace hopper_nvfp4
 
-// logits [T, E] bf16 -> topk_ids [T, top_k] int32, topk_weights [T, top_k] bf16.
+// logits [T, E] bf16 or fp32 -> topk_ids [T, top_k] int32, topk_weights [T, top_k] bf16.
 std::tuple<torch::Tensor, torch::Tensor> route_renormalize(const torch::Tensor& logits, int64_t top_k) {
-  TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == torch::kBFloat16 && logits.dim() == 2 &&
+  bool const fp32 = logits.scalar_type() == torch::kFloat32;
+  TORCH_CHECK(logits.is_cuda() && (fp32 || logits.scalar_type() == torch::kBFloat16) && logits.dim() == 2 &&
               logits.is_contiguous());
   TORCH_CHECK(top_k == 8, "only top_k = 8 is instantiated");
   int64_t const T = logits.size(0), E = logits.size(1);
   TORCH_CHECK(E <= 256 && E >= top_k);
   auto ids = torch::empty({T, top_k}, logits.options().dtype(torch::kInt32));
-  auto weights = torch::empty({T, top_k}, logits.options());
+  auto weights = torch::empty({T, top_k}, logits.options().dtype(torch::kBFloat16));
   if (T == 0) return {ids, weights};
   int const threads = 256;
   int64_t const blocks = (T * 32 + threads - 1) / threads;
-  hopper_nvfp4::route_kernel<8, 8><<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const uint16_t*>(logits.data_ptr()), T, static_cast<int>(E), ids.data_ptr<int32_t>(),
-      reinterpret_cast<__nv_bfloat16*>(weights.data_ptr()));
+  auto const stream = at::cuda::getCurrentCUDAStream();
+  auto* const out = reinterpret_cast<__nv_bfloat16*>(weights.data_ptr());
+  if (fp32) {
+    hopper_nvfp4::route_kernel<float, 8, 8><<<blocks, threads, 0, stream>>>(
+        logits.data_ptr<float>(), T, static_cast<int>(E), ids.data_ptr<int32_t>(), out);
+  } else {
+    hopper_nvfp4::route_kernel<__nv_bfloat16, 8, 8><<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(logits.data_ptr()), T, static_cast<int>(E), ids.data_ptr<int32_t>(),
+        out);
+  }
   return {ids, weights};
 }
 
