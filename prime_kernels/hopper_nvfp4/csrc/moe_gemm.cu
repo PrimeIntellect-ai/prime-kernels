@@ -121,10 +121,11 @@ __device__ __forceinline__ void mma_chunk(float (&acc)[NT][4], float (&acc_up)[N
   }
 }
 
-// Swap-AB grouped GEMM: each warp owns one 16-feature weight tile (and its up tile when GATED) and streams it over K
+// Swap-AB grouped GEMM: each warp owns one 16-feature weight tile and a second one (the up tile when GATED, the tile
+// n_out / 2 features further when PAIRED) and streams them over K
 // through a kDepth-deep register ring; the CTA's BM activation rows are staged kStageK at a time into double-buffered
 // smem as exact FP16 (e2m1 * sf * 2^-7), the next stage loaded into registers while the current one is consumed.
-template <int NT, bool GATED, bool A_PER_TOKEN>
+template <int NT, bool GATED, bool A_PER_TOKEN, bool PAIRED>
 __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
     moe_gemm_kernel(const uint8_t* __restrict__ a_packed, const uint8_t* __restrict__ a_sf,
                     const float* __restrict__ a_scale, const uint4* __restrict__ w_codes,
@@ -150,10 +151,11 @@ __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
 
   // weight stream first: its latency overlaps the row setup and the first activation stage
   int const tiles_per_expert = w_rows / 16;
+  constexpr bool kTwo = GATED || PAIRED;
   int const rt = blockIdx.y * kGemmWarps + warp;  // 16-row tile of this warp (gate tile when GATED)
   const uint4* gc = w_codes + (static_cast<int64_t>(expert) * tiles_per_expert + rt) * num_chunks * 32 + lane;
   const uint2* gs = w_scales + (static_cast<int64_t>(expert) * tiles_per_expert + rt) * num_chunks * 8 + lane / 4;
-  int64_t const up_off = static_cast<int64_t>(n_out / 16) * num_chunks;  // up tiles follow the gate tiles
+  int64_t const up_off = static_cast<int64_t>(n_out / (GATED ? 16 : 32)) * num_chunks;  // second tile
   uint4 cbuf[kDepth], ubuf[kDepth];
   uint2 sbuf[kDepth], vbuf[kDepth];
 #pragma unroll
@@ -161,7 +163,7 @@ __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
     if (i < num_chunks) {
       cbuf[i] = ld_stream(gc + i * 32);
       sbuf[i] = ld_stream(gs + i * 8);
-      if constexpr (GATED) {
+      if constexpr (kTwo) {
         ubuf[i] = ld_stream(gc + (up_off + i) * 32);
         vbuf[i] = ld_stream(gs + (up_off + i) * 8);
       }
@@ -281,12 +283,12 @@ __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
           if (c + kDepth < num_chunks) {
             cbuf[i] = ld_stream(gc + (c + kDepth) * 32);
             sbuf[i] = ld_stream(gs + (c + kDepth) * 8);
-            if constexpr (GATED) {
+            if constexpr (kTwo) {
               ubuf[i] = ld_stream(gc + (up_off + c + kDepth) * 32);
               vbuf[i] = ld_stream(gs + (up_off + c + kDepth) * 8);
             }
           }
-          mma_chunk<NT, GATED>(acc, acc_up, codes, scales, codes_up, scales_up, cur, stride, (c - c0) * kChunk +
+          mma_chunk<NT, kTwo>(acc, acc_up, codes, scales, codes_up, scales_up, cur, stride, (c - c0) * kChunk +
                                (c0 * kChunk - k_off), lane);
         }
       }
@@ -298,7 +300,8 @@ __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
   }
   if (kResident) __syncthreads();  // act smem is reused for the output tile
 
-  // epilogue: fragment (feature g / g + 8, tokens 2t, 2t + 1) -> smem [BM][kTileN] bf16 -> coalesced rows
+  // epilogue: fragment (feature g / g + 8, tokens 2t, 2t + 1) -> smem [BM][kOut * kTileN] bf16 -> coalesced rows
+  constexpr int kOut = PAIRED && !GATED ? 2 : 1;
   __nv_bfloat16* tile = reinterpret_cast<__nv_bfloat16*>(smem);
   int const g = lane / 4, t = lane % 4;
 #pragma unroll
@@ -312,18 +315,21 @@ __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
       if constexpr (GATED) {
         float const up = __fmul_rn(__fmul_rn(acc_up[nt][e], kAccScale), s);
         v = __fmul_rn(__fdiv_rn(v, __fadd_rn(1.0f, expf(-v))), up);
+      } else if constexpr (PAIRED) {
+        tile[token * kOut * kTileN + kTileN + feature] =
+            __float2bfloat16_rn(__fmul_rn(__fmul_rn(acc_up[nt][e], kAccScale), s));
       }
-      tile[token * kTileN + feature] = __float2bfloat16_rn(v);
+      tile[token * kOut * kTileN + feature] = __float2bfloat16_rn(v);
     }
   }
   __syncthreads();
-  constexpr int kVecsPerRow = kTileN / 8;
-  for (int i = tid; i < BM * kVecsPerRow; i += kThreads) {
-    int const r = i / kVecsPerRow, v = i % kVecsPerRow;
+  constexpr int kVecsPerTile = kTileN / 8;
+  for (int i = tid; i < BM * kOut * kVecsPerTile; i += kThreads) {
+    int const r = i / (kOut * kVecsPerTile), h = i / kVecsPerTile % kOut, v = i % kVecsPerTile;
     int const row = rows[r];
     if (row >= 0) {
-      reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * n_out + blockIdx.y * kTileN)[v] =
-          reinterpret_cast<const uint4*>(tile + r * kTileN)[v];
+      reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * n_out + h * (n_out / 2) + blockIdx.y * kTileN)[v] =
+          reinterpret_cast<const uint4*>(tile + (r * kOut + h) * kTileN)[v];
     }
   }
 }
@@ -612,7 +618,7 @@ std::tuple<torch::Tensor, torch::Tensor> repack_weight_nvfp4(const torch::Tensor
   return {codes, scales};
 }
 
-template <int NT, bool GATED, bool A_PER_TOKEN>
+template <int NT, bool GATED, bool A_PER_TOKEN, bool PAIRED>
 static void launch_moe_gemm(const torch::Tensor& a_packed, const torch::Tensor& a_sf, const torch::Tensor& a_scale,
                             const torch::Tensor& w_codes, const torch::Tensor& w_scales,
                             const torch::Tensor& w_scale2, torch::Tensor& out, const torch::Tensor& sorted_ids,
@@ -621,11 +627,11 @@ static void launch_moe_gemm(const torch::Tensor& a_packed, const torch::Tensor& 
   int const n_out = out.size(1);
   int const w_rows = w_codes.size(1) * 16;
   size_t const act_bytes = NT <= 2 ? 8 * NT * (K + 8) * sizeof(__half) : 2 * 8 * NT * hopper_nvfp4::kActStride * sizeof(__half);
-  size_t const smem = std::max<size_t>(act_bytes,
-                                       8 * NT * hopper_nvfp4::kTileN * sizeof(__nv_bfloat16));
-  auto kernel = hopper_nvfp4::moe_gemm_kernel<NT, GATED, A_PER_TOKEN>;
+  size_t const smem = std::max<size_t>(act_bytes, 8 * NT * 2 * hopper_nvfp4::kTileN * sizeof(__nv_bfloat16));
+  TORCH_CHECK(!PAIRED || GATED || n_out % (2 * hopper_nvfp4::kTileN) == 0);
+  auto kernel = hopper_nvfp4::moe_gemm_kernel<NT, GATED, A_PER_TOKEN, PAIRED>;
   TORCH_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess);
-  dim3 grid(expert_ids.size(0), n_out / hopper_nvfp4::kTileN);
+  dim3 grid(expert_ids.size(0), n_out / hopper_nvfp4::kTileN / (PAIRED && !GATED ? 2 : 1));
   kernel<<<grid, hopper_nvfp4::kGemmWarps * 32, smem, at::cuda::getCurrentCUDAStream()>>>(
       a_packed.data_ptr<uint8_t>(), a_sf.data_ptr<uint8_t>(), a_scale.data_ptr<float>(),
       reinterpret_cast<const uint4*>(w_codes.data_ptr()), reinterpret_cast<const uint2*>(w_scales.data_ptr()),
@@ -644,14 +650,14 @@ void moe_gemm_nvfp4(const torch::Tensor& a_packed, const torch::Tensor& a_sf, co
   TORCH_CHECK(out.scalar_type() == torch::kBFloat16 && out.is_contiguous() && out.size(1) % hopper_nvfp4::kTileN == 0);
   TORCH_CHECK(a_packed.size(1) * 2 == w_codes.size(2) * hopper_nvfp4::kChunk);
   TORCH_CHECK(w_codes.size(1) * 16 == (gated ? 2 : 1) * out.size(1));
-#define PRIME_MOE_GEMM_CASE(NT)                                                                                     \
-  if (block_m == 8 * NT) {                                                                                         \
-    if (gated && a_per_token)                                                                                      \
-      return launch_moe_gemm<NT, true, true>(a_packed, a_sf, a_scale, w_codes, w_scales, w_scale2, out, sorted_ids, \
-                                             expert_ids, num_post_padded, top_k);                                   \
-    if (!gated && !a_per_token)                                                                                    \
-      return launch_moe_gemm<NT, false, false>(a_packed, a_sf, a_scale, w_codes, w_scales, w_scale2, out,          \
-                                               sorted_ids, expert_ids, num_post_padded, top_k);                     \
+#define PRIME_MOE_GEMM_CASE(NT)                                                                                 \
+  if (block_m == 8 * NT) {                                                                                     \
+    if (gated && a_per_token)                                                                                  \
+      return launch_moe_gemm<NT, true, true, false>(a_packed, a_sf, a_scale, w_codes, w_scales, w_scale2, out, \
+                                                    sorted_ids, expert_ids, num_post_padded, top_k);           \
+    if (!gated && !a_per_token)                                                                                \
+      return launch_moe_gemm<NT, false, false, NT == 1>(a_packed, a_sf, a_scale, w_codes, w_scales, w_scale2,  \
+                                                        out, sorted_ids, expert_ids, num_post_padded, top_k);  \
   }
   PRIME_MOE_GEMM_CASE(1)
   PRIME_MOE_GEMM_CASE(2)
