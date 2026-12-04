@@ -8,8 +8,8 @@
 // the per-token and per-expert scales, SwiGLU and one BF16 rounding, as in the reference epilogue.
 //
 // Weights must be in the `repack_weight` layout: per expert, 16-row tile `rt` and 64-column chunk `kc`, one uint4 per
-// lane (4 k16 steps, one 32-bit word each = the lane's 8 A-fragment codes) and one uint2 per lane group (the E4M3
-// scales of rows g and g + 8 for the 4 steps).
+// lane (4 k16 steps, one 32-bit word each = the lane's 8 A-fragment codes, bit-placed for `dequant_a`) and one uint2
+// per lane group (the E4M3 scales of rows g and g + 8 for the 4 steps).
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
@@ -64,15 +64,18 @@ __device__ __forceinline__ __half2 e4m3x2_to_f16x2(uint32_t bytes) {
   return u2h(r);
 }
 
-// A fragment of k16 step j from a lane's repacked word and the scales of rows g / g + 8.
+// A fragment of k16 step j from a lane's repacked word and the scales of rows g / g + 8. Each fragment register is
+// the word shifted so its two codes' signs land on bits 15 / 31 and magnitudes on bits 9-11 / 25-27 (e2m1 * 2^-14);
+// repack_weight places them so registers 0 and 1 need one mask, 2 and 3 a separate sign and magnitude shift.
 __device__ __forceinline__ void dequant_a(uint32_t q, uint2 scales, int j, uint32_t (&a)[4]) {
+  constexpr uint32_t kSign = 0x80008000u, kMag = 0x0E000E00u;
   uint32_t const sbytes = j < 2 ? scales.x : scales.y;
   __half2 const s = e4m3x2_to_f16x2(sbytes >> (16 * (j % 2)));
   __half2 const s_lo = __low2half2(s), s_hi = __high2half2(s);
-  a[0] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(q)), s_lo));
-  a[1] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(q << 4)), s_hi));
-  a[2] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(q << 8)), s_lo));
-  a[3] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(q << 12)), s_hi));
+  a[0] = h2u(__hmul2(u2h(q & (kSign | kMag)), s_lo));
+  a[1] = h2u(__hmul2(u2h((q << 3) & (kSign | kMag)), s_hi));
+  a[2] = h2u(__hmul2(u2h(((q << 1) & kSign) | ((q << 6) & kMag)), s_lo));
+  a[3] = h2u(__hmul2(u2h(((q << 2) & kSign) | ((q << 9) & kMag)), s_hi));
 }
 
 __device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -276,10 +279,9 @@ __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
       for (int i = 0; i < kDepth; i++) {
         int const c = c0 + i;
         if (c < c_end) {
-          uint4 const codes = cbuf[i];
-          uint2 const scales = sbuf[i];
-          uint4 const codes_up = ubuf[i];
-          uint2 const scales_up = vbuf[i];
+          // consume the slot, then refill it: the load can target the same registers (no copies)
+          mma_chunk<NT, kTwo>(acc, acc_up, cbuf[i], sbuf[i], ubuf[i], vbuf[i], cur, stride, (c - c0) * kChunk +
+                               (c0 * kChunk - k_off), lane);
           if (c + kDepth < num_chunks) {
             cbuf[i] = ld_stream(gc + (c + kDepth) * 32);
             sbuf[i] = ld_stream(gs + (c + kDepth) * 8);
@@ -288,8 +290,6 @@ __global__ void __launch_bounds__(kGemmWarps * 32, NT == 1 ? 5 : 1)
               vbuf[i] = ld_stream(gs + (up_off + c + kDepth) * 8);
             }
           }
-          mma_chunk<NT, kTwo>(acc, acc_up, codes, scales, codes_up, scales_up, cur, stride, (c - c0) * kChunk +
-                               (c0 * kChunk - k_off), lane);
         }
       }
     }
@@ -586,13 +586,16 @@ __global__ void repack_weight_kernel(const uint8_t* __restrict__ packed, const u
   int const g = lane / 4, t = lane % 4;
   int64_t const r0 = e * N + rt * 16 + g, r1 = r0 + 8;
   auto nib = [&](int64_t r, int k) -> uint32_t { return (packed[r * (K / 2) + k / 2] >> ((k & 1) * 4)) & 0xF; };
+  // sign bit and 3-bit magnitude of a code, at the bits dequant_a shifts onto 15 / 9-11 or 31 / 25-27
+  auto place = [](uint32_t v, int sign_bit, int mag_bit) { return ((v >> 3) << sign_bit) | ((v & 7u) << mag_bit); };
 #pragma unroll
   for (int j = 0; j < 4; j++) {
     int const kb = kc * kChunk + 16 * j;
     int const k = kb + 2 * t;
-    uint32_t const word = nib(r1, k + 8) | (nib(r0, k + 8) << 4) | (nib(r1, k) << 8) | (nib(r0, k) << 12) |
-                          (nib(r1, k + 9) << 16) | (nib(r0, k + 9) << 20) | (nib(r1, k + 1) << 24) |
-                          (nib(r0, k + 1) << 28);
+    uint32_t const word = place(nib(r0, k), 15, 9) | place(nib(r0, k + 1), 31, 25) |          // a[0]: as is
+                          place(nib(r1, k), 12, 6) | place(nib(r1, k + 1), 28, 22) |          // a[1]: << 3
+                          place(nib(r0, k + 8), 14, 3) | place(nib(r0, k + 9), 30, 19) |      // a[2]: << 1, << 6
+                          place(nib(r1, k + 8), 13, 0) | place(nib(r1, k + 9), 29, 16);       // a[3]: << 2, << 9
     codes[idx * 4 + j] = word;
     if (t == 0) {
       int64_t const sidx = ((idx / 32) * 8 + g) * 8 + 2 * j;
