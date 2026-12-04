@@ -1,11 +1,11 @@
 // Grouped NVFP4 x NVFP4 expert GEMM for sm90. Weights are the MMA A operand (16 output features per m16n8k16 tile),
 // tokens the B operand (8 per tile), so each expert's weights stream through registers once per block of 8 * NT rows.
 //
-// Exactness: both operands are dequantized to FP16 exactly as e2m1 * sf * 2^-7: the E2M1 code becomes e2m1 * 2^-14 by
-// bit placement (subnormal for 0.5), the E4M3 scale becomes sf * 2^7 by bit placement and an exact power-of-two
-// multiply, and their FP16 product has at most 6 significant bits on a 2^-17 grid. Products are exact in the FP32
-// accumulator, which the epilogue scales back by 2^14 (exact) before the per-token and per-expert scales, SwiGLU and
-// one BF16 rounding, as in the reference epilogue.
+// Exactness: both operands are dequantized to FP16 exactly. The E2M1 code becomes e2m1 * 2^-14 by bit placement
+// (subnormal for 0.5). Weights are multiplied by their E4M3 scale converted with cvt (e2m1 * sf * 2^-14: at most 6
+// significant bits on the 2^-24 grid); activations by sf * 2^7 from bit placement and an exact power-of-two multiply
+// (e2m1 * sf * 2^-7). Products are exact in the FP32 accumulator, which the epilogue scales back by 2^21 (exact) before
+// the per-token and per-expert scales, SwiGLU and one BF16 rounding, as in the reference epilogue.
 //
 // Weights must be in the `repack_weight` layout: per expert, 16-row tile `rt` and 64-column chunk `kc`, one uint4 per
 // lane (4 k16 steps, one 32-bit word each = the lane's 8 A-fragment codes) and one uint2 per lane group (the E4M3
@@ -25,7 +25,7 @@ constexpr int kChunk = 64;                  // K per weight load (repack layout)
 constexpr int kDepth = 4;                   // weight chunks in flight per lane
 constexpr int kStageK = kChunk * kDepth;    // K per activation stage
 constexpr int kActStride = kStageK + 8;     // halves per smem activation row (+8: conflict-free B fragments)
-constexpr float kAccScale = 16384.0f;       // both operands carry 2^-7
+constexpr float kAccScale = 2097152.0f;     // weights carry 2^-14, activations 2^-7
 
 // Nibbles at bits 12-15 and 28-31 -> fp16x2 (e2m1 * 2^-14, sign kept); other bits are ignored.
 __device__ __forceinline__ uint32_t e2m1x2_to_f16x2(uint32_t q) { return (q & 0x80008000u) | ((q >> 3) & 0x0E000E00u); }
@@ -57,11 +57,18 @@ __device__ __forceinline__ void dequant_block16(uint2 codes, __half2 s, uint32_t
   }
 }
 
+// Two E4M3 bytes (low byte -> low half) -> fp16x2, exact.
+__device__ __forceinline__ __half2 e4m3x2_to_f16x2(uint32_t bytes) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<uint16_t>(bytes)));
+  return u2h(r);
+}
+
 // A fragment of k16 step j from a lane's repacked word and the scales of rows g / g + 8.
 __device__ __forceinline__ void dequant_a(uint32_t q, uint2 scales, int j, uint32_t (&a)[4]) {
   uint32_t const sbytes = j < 2 ? scales.x : scales.y;
-  __half2 const s_lo = scale_f16x2((sbytes >> (16 * (j % 2))) & 0xFF);
-  __half2 const s_hi = scale_f16x2((sbytes >> (16 * (j % 2) + 8)) & 0xFF);
+  __half2 const s = e4m3x2_to_f16x2(sbytes >> (16 * (j % 2)));
+  __half2 const s_lo = __low2half2(s), s_hi = __high2half2(s);
   a[0] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(q)), s_lo));
   a[1] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(q << 4)), s_hi));
   a[2] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(q << 8)), s_lo));
