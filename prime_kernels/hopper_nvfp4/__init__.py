@@ -78,11 +78,15 @@ def moe_gemm(
     gated: bool,
     block_m: int,
 ) -> torch.Tensor:
-    """CUDA version of ``nvfp4_moe_gemm`` for up to 32 rows per expert block (block_m in {8, 16, 32}), with ``b`` =
-    (repacked codes, repacked scales, per-expert decode scales). GEMM1 (``gated``) needs ``a_per_token``, GEMM2 not."""
-    torch.ops.hopper_nvfp4.moe_gemm(
-        *a, *b, out, sorted_token_ids, expert_ids, num_tokens_post_padded, top_k, a_per_token, gated, block_m
-    )
+    """CUDA version of ``nvfp4_moe_gemm`` with ``b`` = (repacked codes, repacked scales, per-expert decode scales).
+    block_m 8 / 16 / 32 stream the NVFP4 activations through ``mma.sync``; 64 / 128 dequantize them to FP16 once and
+    run WGMMA. GEMM1 (``gated``) needs ``a_per_token``, GEMM2 not."""
+    routing = (out, sorted_token_ids, expert_ids, num_tokens_post_padded, top_k, a_per_token, gated, block_m)
+    if block_m >= 64:
+        act = torch.ops.hopper_nvfp4.dequant_act(a[0], a[1])
+        torch.ops.hopper_nvfp4.moe_gemm_f16a(act, a[2], *b, *routing)
+    else:
+        torch.ops.hopper_nvfp4.moe_gemm(*a, *b, *routing)
     return out
 
 
@@ -96,6 +100,16 @@ def _repack_weight_fake(packed, sf):
 @torch.library.register_fake("hopper_nvfp4::moe_gemm")
 def _moe_gemm_fake(*args):
     return None
+
+
+@torch.library.register_fake("hopper_nvfp4::moe_gemm_f16a")
+def _moe_gemm_f16a_fake(*args):
+    return None
+
+
+@torch.library.register_fake("hopper_nvfp4::dequant_act")
+def _dequant_act_fake(packed, sf):
+    return packed.new_empty(packed.shape[0], packed.shape[1] * 2, dtype=torch.float16)
 
 
 @torch.library.register_fake("hopper_nvfp4::route")

@@ -9,6 +9,12 @@ void dequantize_mxfp8(const torch::Tensor& x, torch::Tensor& out);
 std::tuple<torch::Tensor, torch::Tensor> route_renormalize(const torch::Tensor& logits, int64_t top_k);
 void moe_finalize(const torch::Tensor& y, const torch::Tensor& topk_weights, torch::Tensor& out);
 std::tuple<torch::Tensor, torch::Tensor> repack_weight_nvfp4(const torch::Tensor& packed, const torch::Tensor& sf);
+torch::Tensor dequant_act_nvfp4(const torch::Tensor& packed, const torch::Tensor& sf);
+void moe_gemm_f16a_nvfp4(const torch::Tensor& act, const torch::Tensor& a_scale, const torch::Tensor& w_codes,
+                         const torch::Tensor& w_scales, const torch::Tensor& w_scale2, torch::Tensor& out,
+                         const torch::Tensor& sorted_ids, const torch::Tensor& expert_ids,
+                         const torch::Tensor& num_post_padded, int64_t top_k, bool a_per_token, bool gated,
+                         int64_t block_m);
 void moe_gemm_nvfp4(const torch::Tensor& a_packed, const torch::Tensor& a_sf, const torch::Tensor& a_scale,
                     const torch::Tensor& w_codes, const torch::Tensor& w_scales, const torch::Tensor& w_scale2,
                     torch::Tensor& out, const torch::Tensor& sorted_ids, const torch::Tensor& expert_ids,
@@ -35,6 +41,13 @@ TORCH_LIBRARY_FRAGMENT(hopper_nvfp4, m) {
       "Tensor(a!) out, Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, int top_k, bool a_per_token, "
       "bool gated, int block_m) -> ()");
   m.impl("moe_gemm", torch::kCUDA, &moe_gemm_nvfp4);
+  m.def("dequant_act(Tensor packed, Tensor sf) -> Tensor");
+  m.impl("dequant_act", torch::kCUDA, &dequant_act_nvfp4);
+  m.def(
+      "moe_gemm_f16a(Tensor act, Tensor a_scale, Tensor w_codes, Tensor w_scales, Tensor w_scale2, Tensor(a!) out, "
+      "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, int top_k, bool a_per_token, bool gated, "
+      "int block_m) -> ()");
+  m.impl("moe_gemm_f16a", torch::kCUDA, &moe_gemm_f16a_nvfp4);
 }
 
 PYBIND11_MODULE(_C, m) {}

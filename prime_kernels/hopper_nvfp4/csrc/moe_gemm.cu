@@ -321,6 +321,244 @@ __global__ void __launch_bounds__(kGemmWarps * 32)
   }
 }
 
+__device__ __forceinline__ void wgmma_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void wgmma_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+
+__device__ __forceinline__ void fence_async_smem() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
+
+__device__ __forceinline__ void wgmma_m64n64(float (&d)[32], const uint32_t (&a)[4], uint64_t desc) {
+  asm volatile(
+      "{\n"
+      ".reg .pred p;\n"
+      "setp.ne.b32 p, %37, 0;\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, p, 1, 1, 0;\n"
+      "}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc), "r"(1));
+}
+
+// ---- Large-T path: FP16 activations (dequant_act), 2 warpgroups x 64 features, BN tokens per CTA ----
+// Activations stream through a 4-slot cp.async ring of 64-wide K chunks in 128B-swizzled K-major smem (row r's 16-byte
+// chunk c at c ^ (r % 8)); weights stream per lane as in the other kernels.
+constexpr int kV2Slots = 4;
+
+__device__ __forceinline__ uint64_t wgmma_desc_sw128(const void* p) {
+  uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+  return static_cast<uint64_t>((addr >> 4) & 0x3FFF) | (static_cast<uint64_t>(1) << 16) |
+         (static_cast<uint64_t>(1024 >> 4) << 32) | (static_cast<uint64_t>(1) << 62);
+}
+
+__device__ __forceinline__ void cp_async16(void* smem_ptr, const void* gmem_ptr, bool valid) {
+  uint32_t const dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(gmem_ptr), "r"(valid ? 16 : 0)
+               : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void fence_operand_n(float (&d)[N]) {
+#pragma unroll
+  for (int i = 0; i < N; i++) asm volatile("" : "+f"(d[i])::"memory");
+}
+
+__device__ __forceinline__ void wgmma_wait1(uint32_t (&a)[4]) {
+  asm volatile("wgmma.wait_group.sync.aligned 1;\n" : "+r"(a[0]), "+r"(a[1]), "+r"(a[2]), "+r"(a[3])::"memory");
+}
+__device__ __forceinline__ void wgmma_wait0(uint32_t (&a)[4], uint32_t (&b)[4]) {
+  asm volatile("wgmma.wait_group.sync.aligned 0;\n"
+               : "+r"(a[0]), "+r"(a[1]), "+r"(a[2]), "+r"(a[3]), "+r"(b[0]), "+r"(b[1]), "+r"(b[2]), "+r"(b[3])::"memory");
+}
+
+__device__ __forceinline__ void wgmma_m64n128(float (&d)[64], const uint32_t (&a)[4], uint64_t desc) {
+  asm volatile(
+      "{\n"
+      ".reg .pred p;\n"
+      "setp.ne.b32 p, %69, 0;\n"
+      "wgmma.mma_async.sync.aligned.m64n128k16.f32.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63}, {%64, %65, %66, %67}, %68, p, 1, 1, 0;\n"
+      "}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc), "r"(1));
+}
+
+template <int BN>
+__device__ __forceinline__ void wgmma_bn(float (&d)[BN / 2], const uint32_t (&a)[4], uint64_t desc) {
+  if constexpr (BN == 64) wgmma_m64n64(d, a, desc);
+  else wgmma_m64n128(d, a, desc);
+}
+
+// One CTA = BN tokens x (GATED ? 64 gate + 64 up features -> 64 outputs : 128 outputs); warpgroup 1 owns the up
+// rows (GATED) or output features 64-127.
+template <int BN, bool GATED, bool A_PER_TOKEN>
+__global__ void __launch_bounds__(256)
+    moe_gemm_f16a_kernel(const __half* __restrict__ act, const float* __restrict__ a_scale,
+                         const uint4* __restrict__ w_codes, const uint2* __restrict__ w_scales,
+                         const float* __restrict__ w_scale2, __nv_bfloat16* __restrict__ out,
+                         const int32_t* __restrict__ sorted_ids, const int32_t* __restrict__ expert_ids,
+                         const int32_t* __restrict__ num_post_padded, int num_valid, int top_k, int K, int n_out,
+                         int w_rows) {
+  constexpr int kOut = GATED ? 64 : 128;
+  constexpr int kSlotBytes = BN * 128;
+  constexpr int kRowsPerPass = 256 / 8;
+  constexpr int kPasses = BN / kRowsPerPass;
+  int const block = blockIdx.x;
+  if (block * BN >= *num_post_padded) return;
+  int const expert = expert_ids[block];
+  if (expert < 0) return;
+
+  extern __shared__ __align__(1024) unsigned char smem_raw[];
+  unsigned char* smem = smem_raw + ((1024 - static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw)) % 1024) % 1024);
+  __shared__ int rows[BN];
+  __shared__ float row_scale[BN];
+  int const tid = threadIdx.x, wg = tid / 128, warp = (tid % 128) / 32, lane = tid % 32;
+  int const num_chunks = K / kChunk;
+
+  int const tiles_per_expert = w_rows / 16;
+  int64_t const rt = GATED ? blockIdx.y * 4 + warp + wg * (n_out / 16) : blockIdx.y * 8 + wg * 4 + warp;
+  const uint4* gc = w_codes + (static_cast<int64_t>(expert) * tiles_per_expert + rt) * num_chunks * 32 + lane;
+  const uint2* gs = w_scales + (static_cast<int64_t>(expert) * tiles_per_expert + rt) * num_chunks * 8 + lane / 4;
+  uint4 cbuf[kDepth];
+  uint2 sbuf[kDepth];
+#pragma unroll
+  for (int i = 0; i < kDepth; i++) {
+    if (i < num_chunks) {
+      cbuf[i] = ld_stream(gc + i * 32);
+      sbuf[i] = ld_stream(gs + i * 8);
+    }
+  }
+
+  float const w_s2 = w_scale2[expert];
+  if (tid < BN) {
+    int const sid = sorted_ids[block * BN + tid];
+    int const arow = sid < num_valid ? (A_PER_TOKEN ? sid / top_k : sid) : -1;
+    rows[tid] = sid < num_valid ? sid : -1;
+    row_scale[tid] = arow >= 0 ? __fmul_rn(a_scale[arow], w_s2) : 0.0f;
+  }
+  // this thread copies 16-byte chunk `cc` of rows tid / 8 + 32 * p
+  int const cc = tid % 8;
+  const __half* src[kPasses];
+#pragma unroll
+  for (int p = 0; p < kPasses; p++) {
+    int const r = tid / 8 + kRowsPerPass * p;
+    int const sid = sorted_ids[block * BN + r];
+    int64_t const arow = sid < num_valid ? (A_PER_TOKEN ? sid / top_k : sid) : -1;
+    src[p] = arow >= 0 ? act + arow * K + cc * 8 : nullptr;
+  }
+  auto load_chunk = [&](int c) {
+    unsigned char* slot = smem + (c % kV2Slots) * kSlotBytes;
+#pragma unroll
+    for (int p = 0; p < kPasses; p++) {
+      int const r = tid / 8 + kRowsPerPass * p;
+      bool const valid = src[p] != nullptr && c < num_chunks;
+      cp_async16(slot + r * 128 + ((cc ^ (r % 8)) * 16), valid ? src[p] + c * kChunk : act, valid);
+    }
+  };
+  load_chunk(0);
+  cp_async_commit();
+  load_chunk(1);
+  cp_async_commit();
+
+  float acc[BN / 2];
+#pragma unroll
+  for (int i = 0; i < BN / 2; i++) acc[i] = 0.0f;
+  uint32_t A[2][4];
+  for (int c0 = 0; c0 < num_chunks; c0 += kDepth) {
+#pragma unroll
+    for (int i = 0; i < kDepth; i++) {
+      int const c = c0 + i;
+      if (c < num_chunks) {
+        cp_async_wait<1>();
+        fence_async_smem();
+        __syncthreads();  // chunk c visible; every group reading chunk c - 2's slot has retired
+        load_chunk(c + 2);
+        cp_async_commit();
+        uint4 const codes = cbuf[i];
+        uint2 const scales = sbuf[i];
+        if (c + kDepth < num_chunks) {
+          cbuf[i] = ld_stream(gc + (c + kDepth) * 32);
+          sbuf[i] = ld_stream(gs + (c + kDepth) * 8);
+        }
+        uint32_t const words[4] = {codes.x, codes.y, codes.z, codes.w};
+        const unsigned char* slot = smem + (c % kV2Slots) * kSlotBytes;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          dequant_a(words[j], scales, j, A[j % 2]);
+          wgmma_fence();
+          wgmma_bn<BN>(acc, A[j % 2], wgmma_desc_sw128(slot + j * 32));
+          wgmma_commit();
+          wgmma_wait1(A[(j + 1) % 2]);
+        }
+      }
+    }
+  }
+  wgmma_wait0(A[0], A[1]);
+  fence_operand_n<BN / 2>(acc);
+  cp_async_wait<0>();
+  __syncthreads();
+
+  // epilogue: accumulator fragment (feature g / g + 8 of this warp, tokens 8 nt + 2t, + 1)
+  int const g = lane / 4, t = lane % 4;
+  float* up_tile = reinterpret_cast<float*>(smem);                                    // [BN][64] fp32 (GATED)
+  __nv_bfloat16* tile = reinterpret_cast<__nv_bfloat16*>(smem + BN * 64 * sizeof(float));  // [BN][kOut]
+  if constexpr (GATED) {
+    if (wg == 1) {
+#pragma unroll
+      for (int nt = 0; nt < BN / 8; nt++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          int const token = nt * 8 + 2 * t + (e & 1);
+          up_tile[token * 64 + warp * 16 + g + (e >> 1) * 8] = __fmul_rn(__fmul_rn(acc[nt * 4 + e], kAccScale), row_scale[token]);
+        }
+    }
+    __syncthreads();
+    if (wg == 0) {
+#pragma unroll
+      for (int nt = 0; nt < BN / 8; nt++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          int const token = nt * 8 + 2 * t + (e & 1);
+          int const feature = warp * 16 + g + (e >> 1) * 8;
+          float const v = __fmul_rn(__fmul_rn(acc[nt * 4 + e], kAccScale), row_scale[token]);
+          float const up = up_tile[token * 64 + feature];
+          tile[token * kOut + feature] = __float2bfloat16_rn(__fmul_rn(__fdiv_rn(v, __fadd_rn(1.0f, expf(-v))), up));
+        }
+    }
+  } else {
+#pragma unroll
+    for (int nt = 0; nt < BN / 8; nt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        int const token = nt * 8 + 2 * t + (e & 1);
+        int const feature = wg * 64 + warp * 16 + g + (e >> 1) * 8;
+        tile[token * kOut + feature] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(acc[nt * 4 + e], kAccScale), row_scale[token]));
+      }
+  }
+  __syncthreads();
+  constexpr int kVecsPerRow = kOut / 8;
+  for (int i = tid; i < BN * kVecsPerRow; i += 256) {
+    int const rr = i / kVecsPerRow, v = i % kVecsPerRow;
+    int const row = rows[rr];
+    if (row >= 0) {
+      reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * n_out + blockIdx.y * kOut)[v] =
+          reinterpret_cast<const uint4*>(tile + rr * kOut)[v];
+    }
+  }
+}
+
+// NVFP4 activations -> FP16 e2m1 * sf * 2^-7 (exact), the operand format of moe_gemm_f16a_kernel.
+__global__ void dequant_act_kernel(const uint8_t* __restrict__ packed, const uint8_t* __restrict__ sf,
+                                   __half* __restrict__ out, int64_t num_blocks) {
+  int64_t const i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= num_blocks) return;
+  uint32_t v[8];
+  dequant_block16(reinterpret_cast<const uint2*>(packed)[i], scale_f16x2(sf[i]), v);
+  reinterpret_cast<uint4*>(out)[2 * i] = make_uint4(v[0], v[1], v[2], v[3]);
+  reinterpret_cast<uint4*>(out)[2 * i + 1] = make_uint4(v[4], v[5], v[6], v[7]);
+}
+
 // Canonical packed [E, N, K/2] + scales [E, N, K/16] -> the kernel layout (see the file comment).
 __global__ void repack_weight_kernel(const uint8_t* __restrict__ packed, const uint8_t* __restrict__ sf,
                                      uint32_t* __restrict__ codes, uint8_t* __restrict__ scales, int64_t E, int N,
@@ -411,7 +649,65 @@ void moe_gemm_nvfp4(const torch::Tensor& a_packed, const torch::Tensor& a_sf, co
   PRIME_MOE_GEMM_CASE(1)
   PRIME_MOE_GEMM_CASE(2)
   PRIME_MOE_GEMM_CASE(4)
-  PRIME_MOE_GEMM_CASE(8)
 #undef PRIME_MOE_GEMM_CASE
   TORCH_CHECK(false, "unsupported moe_gemm config: block_m ", block_m, " gated ", gated, " a_per_token ", a_per_token);
+}
+
+torch::Tensor dequant_act_nvfp4(const torch::Tensor& packed, const torch::Tensor& sf) {
+  TORCH_CHECK(packed.is_cuda() && packed.dim() == 2 && packed.is_contiguous() && sf.is_contiguous());
+  int64_t const M = packed.size(0), K = packed.size(1) * 2;
+  TORCH_CHECK(sf.numel() == M * K / 16);
+  auto out = torch::empty({M, K}, packed.options().dtype(torch::kHalf));
+  int64_t const n = M * K / 16;
+  if (n == 0) return out;
+  hopper_nvfp4::dequant_act_kernel<<<(n + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      packed.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), reinterpret_cast<__half*>(out.data_ptr()), n);
+  return out;
+}
+
+template <int BN, bool GATED, bool A_PER_TOKEN>
+static void launch_moe_gemm_f16a(const torch::Tensor& act, const torch::Tensor& a_scale, const torch::Tensor& w_codes,
+                                 const torch::Tensor& w_scales, const torch::Tensor& w_scale2, torch::Tensor& out,
+                                 const torch::Tensor& sorted_ids, const torch::Tensor& expert_ids,
+                                 const torch::Tensor& num_post_padded, int64_t top_k) {
+  int const K = act.size(1);
+  int const n_out = out.size(1);
+  constexpr int kOut = GATED ? 64 : 128;
+  TORCH_CHECK(n_out % kOut == 0, "moe_gemm_f16a: n_out % ", kOut);
+  size_t const smem = 1024 + std::max<size_t>(hopper_nvfp4::kV2Slots * BN * 128,
+                                              BN * 64 * sizeof(float) + BN * kOut * sizeof(__nv_bfloat16));
+  auto kernel = hopper_nvfp4::moe_gemm_f16a_kernel<BN, GATED, A_PER_TOKEN>;
+  TORCH_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess);
+  dim3 grid(expert_ids.size(0), n_out / kOut);
+  kernel<<<grid, 256, smem, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const __half*>(act.data_ptr()), a_scale.data_ptr<float>(),
+      reinterpret_cast<const uint4*>(w_codes.data_ptr()), reinterpret_cast<const uint2*>(w_scales.data_ptr()),
+      w_scale2.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), sorted_ids.data_ptr<int32_t>(),
+      expert_ids.data_ptr<int32_t>(), num_post_padded.data_ptr<int32_t>(), static_cast<int>(out.size(0)),
+      static_cast<int>(top_k), K, n_out, static_cast<int>(w_codes.size(1) * 16));
+}
+
+// Large-T expert GEMM on FP16 activations from dequant_act (block_m 64 or 128).
+void moe_gemm_f16a_nvfp4(const torch::Tensor& act, const torch::Tensor& a_scale, const torch::Tensor& w_codes,
+                         const torch::Tensor& w_scales, const torch::Tensor& w_scale2, torch::Tensor& out,
+                         const torch::Tensor& sorted_ids, const torch::Tensor& expert_ids,
+                         const torch::Tensor& num_post_padded, int64_t top_k, bool a_per_token, bool gated,
+                         int64_t block_m) {
+  TORCH_CHECK(act.scalar_type() == torch::kHalf && act.is_contiguous() && out.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(act.size(1) == w_codes.size(2) * hopper_nvfp4::kChunk);
+  TORCH_CHECK(w_codes.size(1) * 16 == (gated ? 2 : 1) * out.size(1));
+#define PRIME_MOE_GEMM_F16A_CASE(BN)                                                                         \
+  if (block_m == BN) {                                                                                     \
+    if (gated && a_per_token)                                                                              \
+      return launch_moe_gemm_f16a<BN, true, true>(act, a_scale, w_codes, w_scales, w_scale2, out, sorted_ids, \
+                                                  expert_ids, num_post_padded, top_k);                     \
+    if (!gated && !a_per_token)                                                                            \
+      return launch_moe_gemm_f16a<BN, false, false>(act, a_scale, w_codes, w_scales, w_scale2, out,          \
+                                                    sorted_ids, expert_ids, num_post_padded, top_k);         \
+  }
+  PRIME_MOE_GEMM_F16A_CASE(64)
+  PRIME_MOE_GEMM_F16A_CASE(128)
+#undef PRIME_MOE_GEMM_F16A_CASE
+  TORCH_CHECK(false, "unsupported moe_gemm_f16a config: block_m ", block_m, " gated ", gated, " a_per_token ",
+              a_per_token);
 }
