@@ -19,6 +19,14 @@ __device__ __forceinline__ float e2m1_code_to_float(uint32_t code) {
   return (code & 8) ? -v : v;
 }
 
+// The dequantized E2M1 value of `code` given the dequantized magnitudes `base` of 1 and `base15` of 1.5: magnitudes
+// 2^(e - 1) * (m ? 1.5 : 1) for exponent bits e > 0, 0.5 * m for e = 0. Exact while every value stays normal.
+__device__ __forceinline__ float e2m1_dequant_scaled(uint32_t code, float base, float base15) {
+  uint32_t const e = (code >> 1) & 3, m = code & 1;
+  float const magnitude = (e | m) ? mul_rn_ftz(e && m ? base15 : base, __uint_as_float((126u + e) << 23)) : 0.0f;
+  return (code & 8) ? -magnitude : magnitude;
+}
+
 // The 16 / LPB elements `v` (pairs 0..kPairs-1 of this lane, lane `sub` of the LPB lanes owning one 16-element block)
 // with the row's encode scale `sf_scale` (448 * 6 / row amax) and `row_amax`, in the reference's op order: vecMax over
 // the block, both 4/6 candidates, and |error| sums run sequentially over elements 0..15 (each lane continues the running
@@ -50,6 +58,21 @@ __device__ __forceinline__ uint64_t quantize_block_4over6(const __nv_bfloat162 (
   float const out_scale4 = min_ftz(div_rn_ftz(1.0f, mul_rn_ftz(sf4, global_decode)), FLT_MAX);
   float const out_scale6 = min_ftz(div_rn_ftz(1.0f, mul_rn_ftz(sf6, global_decode)), FLT_MAX);
   constexpr float kErrorDenom = 6.0f * 448.0f;
+  // q * sf * row_amax is exact (at most 2 + 4 + 8 significant bits) and scaling by a power of two commutes with the
+  // division's rounding, so while every value stays normal the dequantized values need two divisions per candidate
+  // (q = 1 and 1.5) instead of one per element. Blocks with values outside [2^-100, 2^100] divide per element.
+  auto in_range = [&](float sf) {
+    return sf == 0.0f || (mul_rn_ftz(mul_rn_ftz(0.5f, sf), row_amax) >= 0x1p-100f &&
+                          mul_rn_ftz(mul_rn_ftz(6.0f, sf), row_amax) <= 0x1p100f);
+  };
+  bool const scaled = row_amax > 0.0f && in_range(sf4) && in_range(sf6);
+  float base4 = 0.0f, base4_15 = 0.0f, base6 = 0.0f, base6_15 = 0.0f;
+  if (scaled) {
+    base4 = div_rn_ftz(mul_rn_ftz(sf4, row_amax), kErrorDenom);
+    base4_15 = div_rn_ftz(mul_rn_ftz(mul_rn_ftz(1.5f, sf4), row_amax), kErrorDenom);
+    base6 = div_rn_ftz(mul_rn_ftz(sf6, row_amax), kErrorDenom);
+    base6_15 = div_rn_ftz(mul_rn_ftz(mul_rn_ftz(1.5f, sf6), row_amax), kErrorDenom);
+  }
 
   uint64_t packed4 = 0, packed6 = 0;
   float err4[2 * kPairs], err6[2 * kPairs];
@@ -63,11 +86,17 @@ __device__ __forceinline__ uint64_t quantize_block_4over6(const __nv_bfloat162 (
     float const x[2] = {f.x, f.y};
 #pragma unroll
     for (int j = 0; j < 2; j++) {
-      float const q4 = e2m1_code_to_float(byte4 >> (4 * j)), q6 = e2m1_code_to_float(byte6 >> (4 * j));
-      float const deq4 = row_amax > 0.0f ? div_rn_ftz(mul_rn_ftz(mul_rn_ftz(q4, sf4), row_amax), kErrorDenom)
-                                         : mul_rn_ftz(mul_rn_ftz(q4, sf4), global_decode);
-      float const deq6 = row_amax > 0.0f ? div_rn_ftz(mul_rn_ftz(mul_rn_ftz(q6, sf6), row_amax), kErrorDenom)
-                                         : mul_rn_ftz(mul_rn_ftz(q6, sf6), global_decode);
+      float deq4, deq6;
+      if (scaled) {
+        deq4 = e2m1_dequant_scaled(byte4 >> (4 * j), base4, base4_15);
+        deq6 = e2m1_dequant_scaled(byte6 >> (4 * j), base6, base6_15);
+      } else {
+        float const q4 = e2m1_code_to_float(byte4 >> (4 * j)), q6 = e2m1_code_to_float(byte6 >> (4 * j));
+        deq4 = row_amax > 0.0f ? div_rn_ftz(mul_rn_ftz(mul_rn_ftz(q4, sf4), row_amax), kErrorDenom)
+                               : mul_rn_ftz(mul_rn_ftz(q4, sf4), global_decode);
+        deq6 = row_amax > 0.0f ? div_rn_ftz(mul_rn_ftz(mul_rn_ftz(q6, sf6), row_amax), kErrorDenom)
+                               : mul_rn_ftz(mul_rn_ftz(q6, sf6), global_decode);
+      }
       err4[2 * i + j] = abs_ftz(sub_rn_ftz(deq4, x[j]));
       err6[2 * i + j] = abs_ftz(sub_rn_ftz(deq6, x[j]));
     }
