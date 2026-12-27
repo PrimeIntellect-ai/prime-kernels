@@ -95,11 +95,11 @@ def unsupported_shape_reason(
         return "query, key, and value batch and head dimensions must match"
     if indices.shape[:2] != (batch_size, query_length):
         return "indices batch and query dimensions must match query"
-    if query_length == 0 or kv_length == 0 or indices.shape[-1] == 0:
+    if batch_size == 0 or query_length == 0 or kv_length == 0 or indices.shape[-1] == 0:
         return "query, key, value, and selection dimensions must be non-empty"
     if batch_size * kv_length >= 2**28:
         return "at most 2**28 key tokens are supported"
-    if num_kv_heads == 0 or num_query_heads % num_kv_heads:
+    if num_kv_heads == 0 or num_query_heads == 0 or num_query_heads % num_kv_heads:
         return "query heads must be divisible by KV heads"
     if num_query_heads // num_kv_heads > MAX_QUERY_HEADS_PER_KV_HEAD:
         return f"at most {MAX_QUERY_HEADS_PER_KV_HEAD} query heads per KV head are supported"
