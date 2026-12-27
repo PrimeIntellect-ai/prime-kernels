@@ -128,11 +128,13 @@ __device__ __forceinline__ uint64_t quantize_block_4over6(const __nv_bfloat162 (
 // LPB lanes per 16-element block (1: most work per thread, for throughput; 8: for latency at small M). A row's
 // K / 16 * LPB threads span ceil(that / 256) CTAs of 256 threads, or one CTA holds 256 / that rows; every CTA reduces its
 // rows' amax over the whole row first.
-template <int LPB>
+// F16: write the quantized values dequantized exactly into FP16 (e2m1 * sf * 2^-7, as dequant_act) instead of the
+// packed codes and block scales.
+template <int LPB, bool F16>
 __global__ void __launch_bounds__(256)
     quantize_act_kernel(const __nv_bfloat162* __restrict__ x, int64_t num_rows, int num_blocks_per_row,
                         int threads_per_row, float global_scale_inv, uint8_t* __restrict__ packed,
-                        uint8_t* __restrict__ sf_out, float* __restrict__ token_scale) {
+                        uint8_t* __restrict__ sf_out, __half* __restrict__ values, float* __restrict__ token_scale) {
   constexpr int kPairs = 8 / LPB;
   int const cta_threads = min(threads_per_row, 256), rows_per_cta = 256 / cta_threads;
   int const ctas_per_row = threads_per_row / cta_threads;
@@ -189,7 +191,26 @@ __global__ void __launch_bounds__(256)
   for (int i = 0; i < kPairs; i++) v[i] = reinterpret_cast<const __nv_bfloat162&>(w[i]);
   uint8_t sf_byte;
   uint64_t const bytes = quantize_block_4over6<LPB>(v, sub, encode, row_amax, sf_byte);
-  if (valid) {
+  if (valid && F16) {
+    __half2 const s = scale_f16x2(sf_byte);
+    uint32_t h[kPairs];
+#pragma unroll
+    for (int i = 0; i < kPairs; i++) {
+      uint32_t const byte = static_cast<uint32_t>(bytes >> (8 * i)) & 0xFFu;
+      h[i] = h2u(__hmul2(u2h(e2m1x2_to_f16x2(((byte & 0xFu) << 12) | ((byte >> 4) << 28))), s));
+    }
+    __half* dst = values + (row * num_blocks_per_row + b) * 16 + sub * 2 * kPairs;
+    if constexpr (kPairs == 8) {
+      reinterpret_cast<uint4*>(dst)[0] = make_uint4(h[0], h[1], h[2], h[3]);
+      reinterpret_cast<uint4*>(dst)[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    } else if constexpr (kPairs == 4) {
+      *reinterpret_cast<uint4*>(dst) = make_uint4(h[0], h[1], h[2], h[3]);
+    } else if constexpr (kPairs == 2) {
+      *reinterpret_cast<uint2*>(dst) = make_uint2(h[0], h[1]);
+    } else {
+      *reinterpret_cast<uint32_t*>(dst) = h[0];
+    }
+  } else if (valid) {
     int64_t const out = row * num_blocks_per_row + b;
     uint8_t* dst = packed + out * 8 + sub * kPairs;
     if constexpr (kPairs == 8) {
@@ -207,19 +228,16 @@ __global__ void __launch_bounds__(256)
 
 }  // namespace hopper_nvfp4
 
-// x: [M, K] bf16. Returns packed [M, K/2] uint8 (low nibble = even element), row-major block scales [M, K/16]
-// (E4M3 bits as uint8) and per-token decode scales [M] fp32.
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_act_nvfp4(const torch::Tensor& x,
-                                                                           double global_scale_inv) {
+namespace {
+
+template <bool F16>
+void launch_quantize_act(const torch::Tensor& x, double global_scale_inv, uint8_t* packed, uint8_t* sf, __half* values,
+                         float* token_scale) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kBFloat16 && x.dim() == 2 && x.is_contiguous());
   int64_t const M = x.size(0), K = x.size(1);
   TORCH_CHECK(K % 16 == 0);
   TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0, "quantize_act_nvfp4: x must be 16-byte aligned");
-  auto opts = x.options().dtype(torch::kUInt8);
-  auto packed = torch::empty({M, K / 2}, opts);
-  auto sf = torch::empty({M, K / 16}, opts);
-  auto token_scale = torch::empty({M}, x.options().dtype(torch::kFloat32));
-  if (M == 0) return {packed, sf, token_scale};
+  if (M == 0) return;
   auto stream = at::cuda::getCurrentCUDAStream();
   int const blocks_per_row = static_cast<int>(K / 16);
   auto launch = [&](auto kernel, int lanes_per_block) {
@@ -229,15 +247,40 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_act_nvfp4(const
     int64_t const ctas = threads_per_row >= 256 ? M * (threads_per_row / 256) : (M + 256 / threads_per_row - 1) /
                                                                                      (256 / threads_per_row);
     kernel<<<ctas, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat162*>(x.data_ptr()), M, blocks_per_row,
-                                     threads_per_row, static_cast<float>(global_scale_inv), packed.data_ptr<uint8_t>(),
-                                     sf.data_ptr<uint8_t>(), token_scale.data_ptr<float>());
+                                     threads_per_row, static_cast<float>(global_scale_inv), packed, sf, values,
+                                     token_scale);
   };
   // few blocks: spread each over 8 lanes for latency; many: one thread per block for throughput
   constexpr int64_t kLatencyBlocks = 32768;  // H200 crossover (24K blocks: 8 lanes 1.6x faster; 64K: 1.2x slower)
   if (M * blocks_per_row <= kLatencyBlocks) {
-    launch(hopper_nvfp4::quantize_act_kernel<8>, 8);
+    launch(hopper_nvfp4::quantize_act_kernel<8, F16>, 8);
   } else {
-    launch(hopper_nvfp4::quantize_act_kernel<1>, 1);
+    launch(hopper_nvfp4::quantize_act_kernel<1, F16>, 1);
   }
+}
+
+}  // namespace
+
+// x: [M, K] bf16. Returns packed [M, K/2] uint8 (low nibble = even element), row-major block scales [M, K/16]
+// (E4M3 bits as uint8) and per-token decode scales [M] fp32.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_act_nvfp4(const torch::Tensor& x,
+                                                                           double global_scale_inv) {
+  int64_t const M = x.size(0), K = x.size(1);
+  auto opts = x.options().dtype(torch::kUInt8);
+  auto packed = torch::empty({M, K / 2}, opts);
+  auto sf = torch::empty({M, K / 16}, opts);
+  auto token_scale = torch::empty({M}, x.options().dtype(torch::kFloat32));
+  launch_quantize_act<false>(x, global_scale_inv, packed.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), nullptr,
+                             token_scale.data_ptr<float>());
   return {packed, sf, token_scale};
+}
+
+// quantize_act with the values dequantized exactly into FP16 [M, K] (e2m1 * sf * 2^-7, as dequant_act) and the
+// per-token decode scales [M] fp32.
+std::tuple<torch::Tensor, torch::Tensor> quantize_act_f16_nvfp4(const torch::Tensor& x, double global_scale_inv) {
+  auto values = torch::empty({x.size(0), x.size(1)}, x.options().dtype(torch::kHalf));
+  auto token_scale = torch::empty({x.size(0)}, x.options().dtype(torch::kFloat32));
+  launch_quantize_act<true>(x, global_scale_inv, nullptr, nullptr, reinterpret_cast<__half*>(values.data_ptr()),
+                            token_scale.data_ptr<float>());
+  return {values, token_scale};
 }
