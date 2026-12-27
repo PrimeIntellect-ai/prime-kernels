@@ -37,6 +37,20 @@ def quantize_act(
     return torch.ops.hopper_nvfp4.quantize_act(x, global_scale_inv)
 
 
+def quantize_act_f16(
+    x: torch.Tensor, global_scale_inv: float = PER_TOKEN_GLOBAL_SCALE_INV
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``quantize_act`` with the quantized values dequantized exactly into FP16 (``e2m1 * sf * 2^-7``, as
+    ``dequant_act`` gives them): ``x`` [M, K] BF16 -> FP16 [M, K] and FP32 per-token decode scales [M]."""
+    return torch.ops.hopper_nvfp4.quantize_act_f16(x, global_scale_inv)
+
+
+def dequant_act(packed: torch.Tensor, block_scales: torch.Tensor) -> torch.Tensor:
+    """Packed E2M1 [M, K // 2] and E4M3 block scales [M, K // 16] (uint8) -> FP16 [M, K] of ``e2m1 * sf * 2^-7``
+    (exact)."""
+    return torch.ops.hopper_nvfp4.dequant_act(packed, block_scales)
+
+
 def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """FlashInfer's MXFP8 quantizer (cute-dsl, as vLLM's online MXFP8 linears run it): ``x`` [..., K] BF16 -> E4M3
     values (uint8 bits, same shape) and E8M0 scales [..., K // 32] (uint8)."""
@@ -160,6 +174,11 @@ def _quantize_mxfp8_fake(x):
 def _quantize_weight_fake(w, global_scale):
     E, N, K = w.shape
     return w.new_empty(E, N, K // 2, dtype=torch.uint8), w.new_empty(E, N, K // 16, dtype=torch.uint8)
+
+
+@torch.library.register_fake("hopper_nvfp4::quantize_act_f16")
+def _quantize_act_f16_fake(x, global_scale_inv):
+    return x.new_empty(x.shape, dtype=torch.float16), x.new_empty(x.shape[0], dtype=torch.float32)
 
 
 @torch.library.register_fake("hopper_nvfp4::quantize_act")

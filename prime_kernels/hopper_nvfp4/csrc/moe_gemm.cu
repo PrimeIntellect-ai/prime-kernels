@@ -27,19 +27,6 @@ constexpr int kStageK = kChunk * kDepth;    // K per activation stage
 constexpr int kActStride = kStageK + 8;     // halves per smem activation row (+8: conflict-free B fragments)
 constexpr float kAccScale = 2097152.0f;     // weights carry 2^-14, activations 2^-7
 
-// Nibbles at bits 12-15 and 28-31 -> fp16x2 (e2m1 * 2^-14, sign kept); other bits are ignored.
-__device__ __forceinline__ uint32_t e2m1x2_to_f16x2(uint32_t q) { return (q & 0x80008000u) | ((q >> 3) & 0x0E000E00u); }
-
-// E4M3 scale byte (non-negative) -> fp16x2 of sf * 2^7 in both halves.
-__device__ __forceinline__ __half2 scale_f16x2(uint32_t byte) {
-  uint32_t const bits = (byte << 7) | (byte << 23);  // sf * 2^-8 (exact, incl. subnormals)
-  __half2 const s = *reinterpret_cast<const __half2*>(&bits);
-  return __hmul2(s, __half2(__ushort_as_half(0x7800), __ushort_as_half(0x7800)));  // * 2^15
-}
-
-__device__ __forceinline__ uint32_t h2u(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
-__device__ __forceinline__ __half2 u2h(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
-
 // 16 canonical packed E2M1 codes (element 2i in the low nibble of byte i) -> 8 fp16x2 of e2m1 * sf * 2^-7.
 __device__ __forceinline__ void dequant_block16(uint2 codes, __half2 s, uint32_t (&out)[8]) {
   uint32_t const w[2] = {codes.x, codes.y};
