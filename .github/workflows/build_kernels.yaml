@@ -3,11 +3,12 @@ name: Build and Release Kernels
 # Builds every wheel prime-rl (and other consumers) pin via `[tool.uv.sources]`:
 # prime-kernels (this repo's own kernels.toml-declared extensions), deep-ep and
 # deep-select (from their pinned deepseek-ai revs), our torchao (from the pytorch/ao
-# rev the MXFP8 training path requires), and modelexpress-server (the ModelExpress
-# server and Valkey binaries, built in the `build-modelexpress-server` job). This repo
-# is the single build+release site for all five — prime-rl only consumes the resulting
-# release, it does not build anything itself (see scripts/install_ep_kernels.sh,
-# scripts/install_deep_select.sh, scripts/build_torchao.sh and
+# rev the MXFP8 training path requires), flash-attn (FlashAttention 2 from its pinned
+# Dao-AILab tag), and modelexpress-server (the ModelExpress server and Valkey binaries,
+# built in the `build-modelexpress-server` job). This repo is the single build+release
+# site for all six: prime-rl only consumes the resulting release, it does not build
+# anything itself (see scripts/install_ep_kernels.sh, scripts/install_deep_select.sh,
+# scripts/build_torchao.sh, scripts/build_flash_attn.sh and
 # scripts/build_modelexpress_server.sh for the pinned revs).
 #
 # Matrix: {kernel} x {arch: x86_64, aarch64}, all built against CUDA 13.0 (matches the
@@ -44,6 +45,7 @@ on:
       - "scripts/install_ep_kernels.sh"
       - "scripts/install_deep_select.sh"
       - "scripts/build_torchao.sh"
+      - "scripts/build_flash_attn.sh"
       - "scripts/build_modelexpress_server.sh"
       - "scripts/pack_bin_wheel.py"
       - "scripts/smoke_test.py"
@@ -55,6 +57,7 @@ on:
       - "scripts/install_ep_kernels.sh"
       - "scripts/install_deep_select.sh"
       - "scripts/build_torchao.sh"
+      - "scripts/build_flash_attn.sh"
       - "scripts/build_modelexpress_server.sh"
       - "scripts/pack_bin_wheel.py"
       - "scripts/smoke_test.py"
@@ -86,7 +89,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kernel: [prime-kernels, deep-ep, deep-select, torchao]
+        kernel: [prime-kernels, deep-ep, deep-select, torchao, flash-attn]
         arch: [x86_64, aarch64]
         include:
           # PyTorch publishes separate manylinux builder images per arch, not a
@@ -183,6 +186,17 @@ jobs:
           export PATH="/tmp/build-env/bin:$PATH"
           bash scripts/build_torchao.sh --wheel-dir dist
 
+      # MAX_JOBS is left unset so build_flash_attn.sh sizes it from available memory:
+      # each nvcc job peaks at about 14 GB, and MAX_JOBS=8 ran this runner out of memory.
+      - name: Build flash-attn wheel
+        if: matrix.kernel == 'flash-attn'
+        env:
+          VIRTUAL_ENV: /tmp/build-env
+          CUDA_HOME: /usr/local/cuda
+        run: |
+          export PATH="/tmp/build-env/bin:$PATH"
+          bash scripts/build_flash_attn.sh --wheel-dir dist
+
       - name: Inspect wheel
         run: |
           ls -lh dist/
@@ -277,7 +291,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kernel: [prime-kernels, deep-ep, deep-select, torchao]
+        kernel: [prime-kernels, deep-ep, deep-select, torchao, flash-attn]
     runs-on: vm
     # `env` isn't available in `container:` (GitHub Actions only exposes it inside
     # steps), so this has to be a literal — keep it in sync with CONTAINER_IMAGE above.
