@@ -186,8 +186,8 @@ jobs:
           export PATH="/tmp/build-env/bin:$PATH"
           bash scripts/build_torchao.sh --wheel-dir dist
 
-      # MAX_JOBS is left unset so build_flash_attn.sh sizes it from available memory:
-      # each nvcc job peaks at about 14 GB, and MAX_JOBS=8 ran this runner out of memory.
+      # MAX_JOBS is left unset so build_flash_attn.sh sizes it from available memory
+      # (24 GB per nvcc job): fixed or 9-16 GB-per-job sizing ran these runners out of memory.
       - name: Build flash-attn wheel
         if: matrix.kernel == 'flash-attn'
         env:
