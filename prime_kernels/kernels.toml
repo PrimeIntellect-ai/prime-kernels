@@ -76,3 +76,19 @@ nvcc-flags = ["-O3", "--expt-relaxed-constexpr", "--expt-extended-lambda", "--th
 #include-dirs = [".", "src/include"]
 #arch = ["10.0a", "12.0a"]
 #cxx-std = 20
+
+[hopper_nvfp4]
+description = "NVFP4 / MXFP8 quantizers, MoE routing and finalize bit-identical to Blackwell (FlashInfer / vLLM), NVFP4 MoE and MXFP8 linear GEMMs on Hopper"
+ops = "hopper_nvfp4"
+sources = [
+    "csrc/torch_interface.cpp",
+    "csrc/quant_weight.cu",
+    "csrc/quant_act.cu",
+    "csrc/quant_mxfp8.cu",
+    "csrc/moe_route.cu",
+    "csrc/moe_gemm.cu",
+    "csrc/mxfp8_linear.cu",
+]
+include-dirs = ["csrc"]
+arch = ["9.0a"]
+cxx-std = 20
