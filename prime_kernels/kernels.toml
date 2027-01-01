@@ -57,6 +57,18 @@ cxx-std = 20
 cxx-flags = ["-O3"]
 nvcc-flags = ["-O3", "--expt-relaxed-constexpr", "--expt-extended-lambda", "--threads=2"]
 
+[hopper_mxfp4]
+description = "MXFP4 expert weights with FP8 E8M0 activations on Hopper: quantizers and expert GEMMs"
+ops = "hopper_mxfp4"
+sources = [
+    "csrc/torch_interface.cpp",
+    "csrc/quant.cu",
+]
+arch = ["9.0a"]
+cxx-std = 20
+cxx-flags = ["-O3"]
+nvcc-flags = ["-O3"]
+
 # rmsnorm is not built yet: only its sources are committed. Uncomment the table below to
 # put it back into the build (and to make the registry report on it).
 #
