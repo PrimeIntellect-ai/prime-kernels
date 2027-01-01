@@ -1,5 +1,6 @@
-// MXFP4 weight and FP8-E8M0 activation quantizers for sm90, byte-identical to the float64 reference
-// (mxfp4_ref.py): E8M0 ceil scales, RNE on the E2M1 / E4M3 grids, canonical +0.
+// MXFP4 weight and FP8-E8M0 activation quantizers for sm90. Weights: vLLM's MXFP4 scale rule and E2M1 rounding
+// (identical decoded values to vLLM's `mxfp4_quantize`); activations: the smallest power-of-two scale that holds the
+// block max in E4M3. Round to nearest even, every zero stored as +0.
 //
 // Each thread quantizes 8 consecutive elements (one 16-byte load); the threads of one scale block reduce their amax
 // with shuffles, so loads and stores stay coalesced.
@@ -25,7 +26,7 @@ __global__ void quantize_mxfp4_kernel(const uint4* __restrict__ x, int64_t n8, u
   uint4 const v = live ? x[i] : make_uint4(0, 0, 0, 0);
   uint32_t const w[4] = {v.x, v.y, v.z, v.w};
   float const amax = block_amax<4>(amax8(w));
-  uint32_t const e = e8m0_ceil_e2m1(amax);
+  uint32_t const e = e8m0_mxfp4(amax);
   float const inv = e8m0_inv(e);
   uint32_t out = 0;
 #pragma unroll

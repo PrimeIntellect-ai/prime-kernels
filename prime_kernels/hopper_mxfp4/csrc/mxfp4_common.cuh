@@ -15,11 +15,19 @@ __device__ __forceinline__ uint32_t e8m0_ceil(float amax) {
   uint32_t const r = (bits + 0x7FFFFFu - kMaxMantissa) >> 23;
   return max(r, 1u + kMaxExp) - kMaxExp;
 }
-__device__ __forceinline__ uint32_t e8m0_ceil_e2m1(float amax) { return e8m0_ceil<0x400000u, 2>(amax); }
+// MXFP4 weights use vLLM's rule (downcast_to_mxfp, the OCP MX shared exponent with amax rounded to one mantissa bit):
+// 2^(floor(log2(amax rounded)) - 2), biased E8M0 clamped to [0, 254]. Elements above 6 saturate. An amax that rounds
+// past the FP32 range (>= 1.75 * 2^127) becomes inf in vLLM and clamps to 254.
+__device__ __forceinline__ uint32_t e8m0_mxfp4(float amax) {
+  int32_t const r = static_cast<int32_t>(((__float_as_uint(amax) & 0x7FFFFFFFu) + 0x200000u) >> 23);
+  return r >= 255 ? 254u : static_cast<uint32_t>(max(r - 2, 0));
+}
 __device__ __forceinline__ uint32_t e8m0_ceil_e4m3(float amax) { return e8m0_ceil<0x600000u, 8>(amax); }
 
-// 2^(127 - e) for e in [1, 253]: the exact inverse scale.
-__device__ __forceinline__ float e8m0_inv(uint32_t e) { return __uint_as_float((254u - e) << 23); }
+// 2^(127 - e), the exact inverse scale; e = 254 gives the subnormal 2^-127.
+__device__ __forceinline__ float e8m0_inv(uint32_t e) {
+  return __uint_as_float(e <= 253u ? (254u - e) << 23 : 0x00400000u);
+}
 
 // max |x| over 8 BF16 values (4 bf16x2 words), exact.
 __device__ __forceinline__ float amax8(const uint32_t (&w)[4]) {
@@ -34,7 +42,7 @@ __device__ __forceinline__ float amax8(const uint32_t (&w)[4]) {
   return fmaxf(__uint_as_float(hi), __uint_as_float(lo));
 }
 
-// Magnitude code of |v| <= 6 rounded to nearest, ties to even, on {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
+// Magnitude code of |v| rounded to nearest, ties to even, on {0, 0.5, 1, 1.5, 2, 3, 4, 6}; above 6 saturates to 6.
 __device__ __forceinline__ uint32_t e2m1_mag(float a) {
   return (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
 }
